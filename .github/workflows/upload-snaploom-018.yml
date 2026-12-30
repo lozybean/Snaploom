@@ -7,8 +7,8 @@ permissions:
   contents: write
 jobs:
   upload:
-    if: github.repository == 'lozybean/Snaploom' && github.event.created && !github.event.deleted
-    runs-on: ubuntu-latest
+    if: github.repository == 'lozybean/Snaploom' && !github.event.deleted
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Check the release draft, verify the existing DMG and upload it
@@ -21,6 +21,10 @@ jobs:
           release=repos/$repo/releases/504199514
           file=Snaploom-0.1.8-macOS.dmg
           digest=286a95f27a6788b09ada4cf1f2a8b9c1d3409f7ea21bb71eaf1c47fb4042c937
+          if gh api "$release" | jq -e --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded")' >/dev/null; then
+            echo "Installer already attached."
+            exit 0
+          fi
           gh api "$release" | jq -e '.draft and .tag_name == "v0.1.8" and (.assets | length == 0)'
           gh api "repos/$repo/git/blobs/55cfd843031e31cc15b7234bb8e8bf8759e071d0" --jq .content | base64 --decode > "$file"
           echo "$digest  $file" | sha256sum --check -
