@@ -1,6 +1,6 @@
 [package]
 name = "snaploom"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -21,11 +21,11 @@ objc2-core-video = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-app-kit = {version = "0.3", default-features=false, features = [
  "std", "block2", "objc2-core-foundation", "objc2-core-graphics",
- "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSView",
+ "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSView", "NSTrackingArea", "NSShadow", "NSTextField", "NSText", "NSTextView", "NSTextFieldCell",
  "NSScreen", "NSRunningApplication", "NSEvent", "NSGraphics", "NSGraphicsContext",
  "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
  "NSImage", "NSButton", "NSControl", "NSCell", "NSButtonCell", "NSAlert",
- "NSPasteboard", "NSWorkspace", "NSCursor", "NSColor", "NSFont", "NSBezierPath",
+ "NSPasteboardItem", "NSPasteboard", "NSWorkspace", "NSCursor", "NSColor", "NSFont", "NSBezierPath",
  "NSStringDrawing", "NSAttributedString", "NSImageRep", "NSBitmapImageRep"
 ]}
 

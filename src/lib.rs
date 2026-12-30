@@ -1,6 +1,9 @@
 //! Pixel processing, with no dependency on a particular window system.
 pub mod animation;
+pub mod history;
+pub mod mosaic;
 pub mod scroll;
+pub mod shortcut;
 
 use std::io::Write;
 

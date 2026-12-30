@@ -1,0 +1,106 @@
+//! Publish one pasteboard item so recipients can negotiate image formats
+//! without inserting the poster and the animation as separate attachments.
+use super::output::Saved;
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_app_kit::*;
+use objc2_foundation::*;
+use snaploom::Result;
+
+fn item(data: &NSData, gif: Option<(&NSURL, &[u8])>) -> Result<Retained<NSPasteboardItem>> {
+    let item = NSPasteboardItem::new();
+    let png = unsafe { NSPasteboardTypePNG };
+    if let Some((url, poster)) = gif {
+        if !item.setData_forType(data, ns_string!("com.compuserve.gif")) {
+            return Err("无法复制 GIF".into());
+        }
+        let path = url.absoluteString().ok_or("无法读取 GIF 路径")?;
+        if !item.setString_forType(&path, unsafe { NSPasteboardTypeFileURL })
+            || !item.setData_forType(&NSData::with_bytes(poster), png)
+        {
+            return Err("无法添加 GIF 文件地址或预览图".into());
+        }
+    } else if !item.setData_forType(data, png) {
+        return Err("无法复制 PNG".into());
+    }
+    Ok(item)
+}
+
+fn write(board: &NSPasteboard, item: &NSPasteboardItem) -> Result<()> {
+    let objects = NSArray::from_slice(&[ProtocolObject::<dyn NSPasteboardWriting>::from_ref(item)]);
+    board.clearContents();
+    if board.writeObjects(&objects) {
+        Ok(())
+    } else {
+        Err("无法写入剪贴板".into())
+    }
+}
+
+pub fn copy_png(bytes: &[u8]) -> Result<String> {
+    let image = item(&NSData::with_bytes(bytes), None)?;
+    write(&NSPasteboard::generalPasteboard(), &image)?;
+    Ok("已复制".into())
+}
+
+pub fn after_save(saved: Saved) -> Result<String> {
+    let failed = || {
+        format!(
+            "{}，但未能复制到剪贴板。文件位于 {}",
+            saved.message,
+            saved.path.display()
+        )
+    };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&saved.path.to_string_lossy()));
+    // Reuse the committed file. Avoid a second large Vec for scrolls/GIFs.
+    let data =
+        NSData::dataWithContentsOfURL_options_error(&url, NSDataReadingOptions::MappedIfSafe)
+            .map_err(|_| failed())?;
+    let image =
+        item(&data, saved.poster.as_deref().map(|poster| (&*url, poster))).map_err(|_| failed())?;
+    write(&NSPasteboard::generalPasteboard(), &image).map_err(|_| failed())?;
+    Ok(format!("{}并复制", saved.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pasteboard_offers_gif_file_and_png_as_one_item() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let url = NSURL::fileURLWithPath(ns_string!("/tmp/Snaploom Sample.gif"));
+            let gif = NSData::with_bytes(b"GIF89a");
+            let image = item(&gif, Some((&url, b"poster"))).unwrap();
+            write(&board, &image).unwrap();
+            assert_eq!(board.pasteboardItems().unwrap().count(), 1);
+            assert_eq!(
+                *board.dataForType(ns_string!("com.compuserve.gif")).unwrap(),
+                *gif
+            );
+            assert_eq!(
+                board
+                    .dataForType(unsafe { NSPasteboardTypePNG })
+                    .unwrap()
+                    .length(),
+                6
+            );
+            assert_eq!(
+                board.stringForType(unsafe { NSPasteboardTypeFileURL }),
+                url.absoluteString()
+            );
+            let png = item(&NSData::with_bytes(b"png"), None).unwrap();
+            write(&board, &png).unwrap();
+            assert_eq!(
+                board
+                    .dataForType(unsafe { NSPasteboardTypePNG })
+                    .unwrap()
+                    .length(),
+                3
+            );
+            assert!(
+                board
+                    .dataForType(ns_string!("com.compuserve.gif"))
+                    .is_none()
+            );
+        });
+    }
+}

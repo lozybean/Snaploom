@@ -13,18 +13,17 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub fn directory() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or("找不到用户主目录")?;
-    let dir = PathBuf::from(home).join("Pictures/Snaploom");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
+pub struct Saved {
+    pub path: PathBuf,
+    pub poster: Option<Vec<u8>>,
+    pub message: &'static str,
 }
 
 // Never show a partially written GIF or PNG in Finder.
 struct Pending(PathBuf, PathBuf);
 impl Pending {
     fn create(ext: &str) -> Result<(Self, BufWriter<File>)> {
-        let dir = directory()?;
+        let dir = super::output_directory()?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?;
@@ -41,9 +40,10 @@ impl Pending {
             BufWriter::new(file),
         ))
     }
-    fn commit(self, mut writer: BufWriter<File>) -> Result<()> {
+    fn commit(self, mut writer: BufWriter<File>) -> Result<PathBuf> {
         writer.flush().map_err(|e| e.to_string())?;
-        fs::rename(&self.0, &self.1).map_err(|e| e.to_string())
+        fs::rename(&self.0, &self.1).map_err(|e| e.to_string())?;
+        Ok(self.1.clone())
     }
 }
 impl Drop for Pending {
@@ -52,10 +52,14 @@ impl Drop for Pending {
     }
 }
 
-pub fn save(bytes: &[u8]) -> Result<()> {
+pub fn save(bytes: &[u8]) -> Result<Saved> {
     let (file, mut writer) = Pending::create("png")?;
     writer.write_all(bytes).map_err(|e| e.to_string())?;
-    file.commit(writer)
+    Ok(Saved {
+        path: file.commit(writer)?,
+        poster: None,
+        message: "已保存",
+    })
 }
 
 pub enum Command {
@@ -68,18 +72,19 @@ pub fn record(
     gif: bool,
     rx: Receiver<Command>,
     report: impl Fn(String),
-) -> Result<String> {
+) -> Result<Option<Saved>> {
     let live = Live::start(area, gif)?;
     let started = Instant::now();
     let mut first = None;
     let mut animation = None;
+    let mut poster = None;
     let mut scroll = None;
     let mut seconds = None;
     let mut warning = false;
     let mut capped = false;
     loop {
         match rx.try_recv() {
-            Ok(Command::Cancel) | Err(TryRecvError::Disconnected) => return Ok("已取消".into()),
+            Ok(Command::Cancel) | Err(TryRecvError::Disconnected) => return Ok(None),
             Ok(Command::Finish) => break,
             Err(TryRecvError::Empty) => {}
         }
@@ -104,6 +109,9 @@ pub fn record(
         if gif {
             if animation.is_none() {
                 let (file, writer) = Pending::create("gif")?;
+                let mut png = Vec::new();
+                image.png(&mut png)?;
+                poster = Some(png);
                 animation = Some((file, Animation::new(image.width, image.height, writer)?));
             }
             if let Some((_, gif)) = animation.as_mut() {
@@ -140,21 +148,25 @@ pub fn record(
     let end = Instant::now();
     drop(live);
     report("正在保存".into());
-    if let Some((file, gif)) = animation {
-        file.commit(gif.finish(end.duration_since(first.unwrap()))?)?;
+    let path = if let Some((file, gif)) = animation {
+        file.commit(gif.finish(end.duration_since(first.unwrap()))?)?
     } else if let Some(s) = scroll {
         let (file, mut writer) = Pending::create("png")?;
         s.png(&mut writer)?;
-        file.commit(writer)?;
+        file.commit(writer)?
     } else {
         return Err("还未采集到画面".into());
-    }
-    Ok(if capped {
-        "已达上限并保存"
+    };
+    let message = if capped {
+        "已达上限，已保存"
     } else if warning {
         "已保存匹配部分"
     } else {
         "已保存"
-    }
-    .into())
+    };
+    Ok(Some(Saved {
+        path,
+        poster,
+        message,
+    }))
 }

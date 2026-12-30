@@ -1,6 +1,8 @@
 mod capture;
+mod clipboard;
 mod hotkey;
 mod output;
+mod settings;
 mod ui;
 
 use capture::Region;
@@ -16,7 +18,7 @@ use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCapture
 use objc2_foundation::*;
 use output::Command;
 use snaploom::{Image, Result};
-use std::{cell::RefCell, sync::mpsc, time::Duration};
+use std::{cell::RefCell, fs, path::PathBuf, sync::mpsc, time::Duration};
 
 #[derive(Default)]
 struct State {
@@ -74,6 +76,7 @@ fn done(result: Result<String>) {
             item.setHidden(true)
         }
     });
+    settings::refresh_menu();
     match result {
         Ok(text) => {
             status(&text);
@@ -154,13 +157,21 @@ fn cancel() {
     status("");
 }
 
+fn output_directory() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or("找不到用户主目录")?;
+    let dir = PathBuf::from(home).join("Pictures/Snaploom");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
 fn export(image: Image, frame: NSRect, kind: ui::Tool) {
     dismiss();
-    if kind == ui::Tool::Pin {
+    if matches!(kind, ui::Tool::Pin | ui::Tool::Float) {
         match ui::bitmap(&image) {
             Ok(bitmap) => {
-                ui::pin(bitmap, frame);
-                done(Ok("已贴图".into()))
+                let locked = kind == ui::Tool::Pin;
+                ui::pin(bitmap, frame, locked);
+                done(Ok(if locked { "已固定" } else { "已贴图" }.into()))
             }
             Err(e) => done(Err(e)),
         }
@@ -170,23 +181,15 @@ fn export(image: Image, frame: NSRect, kind: ui::Tool) {
         let mut bytes = Vec::new();
         let result = image.png(&mut bytes).and_then(|_| {
             if kind == ui::Tool::Save {
-                output::save(&bytes)?;
+                output::save(&bytes).map(Some)
+            } else {
+                Ok(None)
             }
-            Ok(())
         });
         DispatchQueue::main().exec_async(move || {
-            done(result.and_then(|_| {
-                if kind == ui::Tool::Save {
-                    return Ok("已保存".into());
-                }
-                let board = NSPasteboard::generalPasteboard();
-                let data = NSData::with_bytes(&bytes);
-                board.clearContents();
-                if board.setData_forType(Some(&data), unsafe { NSPasteboardTypePNG }) {
-                    Ok("已复制".into())
-                } else {
-                    Err("无法写入剪贴板".into())
-                }
+            done(result.and_then(|saved| match saved {
+                Some(file) => clipboard::after_save(file),
+                None => clipboard::copy_png(&bytes),
             }));
         })
     });
@@ -203,6 +206,7 @@ fn record(area: Region, frame: NSRect, gif: bool) {
             item.setHidden(false)
         }
     });
+    settings::refresh_menu();
     status("准备中");
     std::thread::spawn(move || {
         let result = autoreleasepool(|_| {
@@ -212,12 +216,18 @@ fn record(area: Region, frame: NSRect, gif: bool) {
         });
         DispatchQueue::main().exec_async(move || {
             dismiss();
-            done(result);
+            done(result.and_then(|saved| match saved {
+                Some(file) => clipboard::after_save(file),
+                None => Ok("已取消".into()),
+            }));
         })
     });
 }
 
 fn action(id: isize) {
+    if (1..=4).contains(&id) && settings::intercept(id) {
+        return;
+    }
     let recording = STATE.with_borrow(|s| s.recording.clone());
     if let Some(tx) = recording {
         if matches!(id, 1..=3 | 5 | 6) {
@@ -269,6 +279,7 @@ fn action(id: isize) {
                     w,
                     h,
                 ),
+                false,
             )
         }
         7 => {
@@ -277,7 +288,7 @@ fn action(id: isize) {
                 panel.orderOut(None)
             }
         }
-        8 => match output::directory() {
+        8 => match output_directory() {
             Ok(path) => {
                 NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(
                     &NSString::from_str(&path.to_string_lossy()),
@@ -285,8 +296,9 @@ fn action(id: isize) {
             }
             Err(e) => message(&e),
         },
+        11 => settings::show(),
         10 => message(
-            "拖动框选，双击或回车复制。按 Esc 或右键取消，⌘Z 撤销标注。\n\n长图请避开固定栏，等菜单栏显示高度后缓慢向下滚动。录制中再次按截图快捷键即可保存。\n\n贴图可拖动、滚轮缩放，按住 ⌥ 滚动调整透明度，双击或右键关闭。",
+            "拖动蓝色圆点调整选区。悬停图标可查看快捷键。M 打马赛克，T 输入文字，⌘Z 撤销，⇧⌘Z 重做。回车复制，S 保存并复制，Esc 取消。\n\nF 原位固定，P 可移动贴图。点击贴图右上角的大头针或按住 ⌥ 单击切换锁定。滚轮缩放，⌥ 滚轮调整透明度，双击或右键关闭。\n\n长图请避开固定栏，等菜单栏显示高度后缓慢向下滚动。长图或 GIF 再次按截图快捷键即可保存并复制。\n\n可在设置里修改全局快捷键或隐藏菜单栏图标。重新打开应用即可进入设置。",
         ),
         _ => {}
     }
@@ -304,9 +316,9 @@ define_class!(
             let mtm=main_thread();
             let menu=NSMenu::new(mtm);
             for (id,name) in [
-                (5,"结束并保存"),(6,"取消录制"),(1,"区域截图      ⌃⌥A"),(2,"滚动长截图   ⌃⌥S"),
-                (3,"录制 GIF      ⌃⌥G"),(0,""),(4,"贴出剪贴板   ⌃⌥P"),(7,"关闭所有贴图"),
-                (0,""),(8,"打开截图文件夹"),(10,"使用说明"),(9,"退出 Snaploom")
+                (5,"结束并保存"),(6,"取消录制"),(1,"区域截图"),(2,"滚动长截图"),
+                (3,"录制 GIF"),(0,""),(4,"贴出剪贴板"),(7,"关闭所有贴图"),
+                (0,""),(11,"设置…"),(8,"打开截图文件夹"),(10,"使用说明"),(9,"退出 Snaploom")
             ] {
                 if id==0 {menu.addItem(&NSMenuItem::separatorItem(mtm));continue}
                 let item=unsafe {NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -323,8 +335,19 @@ define_class!(
             item.setMenu(Some(&menu));
             STATE.with_borrow_mut(|s|s.status=Some(item));
             status("");
+            settings::refresh_menu();
             let failed=hotkey::install();
-            if !failed.is_empty(){message(&format!("以下快捷键注册失败，仍可使用菜单栏操作。\n{}",failed.join("、")))}
+            if !failed.is_empty(){
+                settings::show();
+                message(&format!("以下快捷键无法注册，可在设置中更换。\n{}",failed.join("、")));
+            } else if settings::hidden() {
+                settings::show();
+            }
+        }
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self,_:&NSApplication,_:bool)->bool{
+            if !STATE.with_borrow(|s|s.busy){settings::show()}
+            true
         }
     }
     impl Delegate {

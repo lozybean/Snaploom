@@ -25,7 +25,7 @@ if ! security find-identity -p codesigning | grep -F "$identity" >/dev/null; the
 fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CARGO_TARGET_DIR="$PWD/target"
-cargo test --locked --lib
+cargo test --locked --lib --test recording
 cargo build --locked --release --bin snaploom
 mkdir -p dist
 stage="$(mktemp -d "$PWD/dist/.package.XXXXXX")"

@@ -1,0 +1,119 @@
+//! Exercise the real file/recording pipeline with a deterministic screen and
+//! a private output directory. Never touches the user's Pictures or clipboard.
+#![cfg(unix)]
+use snaploom::{Image, Result};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+#[path = "../src/mac/output.rs"]
+mod output;
+use output::{Command, Saved};
+
+fn output_directory() -> Result<PathBuf> {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    Ok(DIR
+        .get_or_init(|| {
+            let serial = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("snaploom-test-{}-{serial}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            path
+        })
+        .clone())
+}
+
+mod capture {
+    use super::*;
+    use std::cell::RefCell;
+    pub struct Region(pub Vec<Image>, pub mpsc::Sender<Command>, pub bool);
+    pub struct Live {
+        pub frames: Frames,
+    }
+    impl Live {
+        pub fn start(area: Region, _: bool) -> Result<Self> {
+            Ok(Self {
+                frames: Frames(RefCell::new(area)),
+            })
+        }
+        pub fn check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    // Stop after the last test frame, without timers or a WindowServer.
+    pub struct Frames(RefCell<Region>);
+    impl Frames {
+        pub fn recv_timeout(&self, _: Duration) -> std::result::Result<(Image, Instant), ()> {
+            let mut region = self.0.borrow_mut();
+            let image = region.0.remove(0);
+            if region.0.is_empty() {
+                region
+                    .1
+                    .send(if region.2 {
+                        Command::Cancel
+                    } else {
+                        Command::Finish
+                    })
+                    .unwrap();
+            }
+            Ok((image, Instant::now()))
+        }
+    }
+}
+
+fn record(frames: Vec<Image>, gif: bool, cancel: bool) -> Option<Saved> {
+    let (tx, rx) = mpsc::channel();
+    output::record(capture::Region(frames, tx, cancel), gif, rx, |_| {}).unwrap()
+}
+fn png(image: &Image) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image.png(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn recording_and_clipboard_payloads() {
+    let page = Image {
+        width: 128,
+        height: 160,
+        rgb: (0usize..128 * 160 * 3)
+            .map(|i| ((i * i / 193) % 256) as u8)
+            .collect(),
+    };
+    let frames = || vec![page.crop(0, 0, 128, 120), page.crop(0, 40, 128, 120)];
+    let dir = output_directory().unwrap();
+    let first = png(&frames()[0]);
+    let still = output::save(&first).unwrap();
+    assert_eq!(fs::read(&still.path).unwrap(), first);
+    assert!(still.poster.is_none());
+    fs::remove_file(still.path).unwrap();
+
+    let scroll = record(frames(), false, false).unwrap();
+    assert_eq!(scroll.message, "已保存");
+    assert!(scroll.poster.is_none());
+    let bytes = fs::read(&scroll.path).unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes))
+        .read_info()
+        .unwrap();
+    let mut rgb = vec![0; page.rgb.len()];
+    reader.next_frame(&mut rgb).unwrap();
+    assert_eq!(rgb, page.rgb);
+    fs::remove_file(scroll.path).unwrap();
+
+    let gif = record(frames(), true, false).unwrap();
+    assert_eq!(gif.poster.as_deref(), Some(first.as_slice()));
+    let bytes = fs::read(&gif.path).unwrap();
+    let mut decoder = gif::DecodeOptions::new().read_info(&bytes[..]).unwrap();
+    assert!(decoder.read_next_frame().unwrap().is_some());
+    assert!(decoder.read_next_frame().unwrap().is_some());
+    assert!(decoder.read_next_frame().unwrap().is_none());
+    fs::remove_file(gif.path).unwrap();
+
+    assert!(record(frames(), true, true).is_none());
+    assert!(record(frames(), false, true).is_none());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_dir(dir).unwrap();
+}
