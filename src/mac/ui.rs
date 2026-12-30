@@ -7,7 +7,7 @@ mod recognize;
 mod resize;
 pub(super) use live::LiveUI;
 mod toolbar;
-use super::{Region, STATE, main_thread};
+use super::{Region, STATE, main_thread, windows::Picker};
 use annotation::Mark;
 use objc2::{
     AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained,
@@ -199,6 +199,7 @@ struct Selection {
     screen: NSRect,
     area: Region,
     selected: Option<NSRect>,
+    picker: Picker,
     tool: Tool,
     drag: Option<Mark>,
     moving: Option<(NSPoint, NSRect)>,
@@ -253,7 +254,7 @@ impl Selection {
         color(0.02, 0.035, 0.06, 0.47).setFill();
         let bg = color(0.12, 0.13, 0.16, 0.94);
         let white = NSColor::whiteColor();
-        let Some(r) = self.selected else {
+        let Some(r) = self.selected.or(self.picker.preview()) else {
             NSBezierPath::fillRect(bounds);
             let hint = "拖动框选   ·   空格选全屏   ·   Esc 取消";
             let label = rect(
@@ -276,15 +277,42 @@ impl Selection {
         ] {
             NSBezierPath::fillRect(area)
         }
-        NSGraphicsContext::saveGraphicsState_class();
-        NSBezierPath::bezierPathWithRect(r).addClip();
-        let _ = annotation::draw_all(self, r, false);
-        NSGraphicsContext::restoreGraphicsState_class();
+        if self.selected.is_some() {
+            NSGraphicsContext::saveGraphicsState_class();
+            NSBezierPath::bezierPathWithRect(r).addClip();
+            let _ = annotation::draw_all(self, r, false);
+            NSGraphicsContext::restoreGraphicsState_class();
+        }
         let blue = toolbar::blue();
         blue.setStroke();
         let border = NSBezierPath::bezierPathWithRect(r);
         border.setLineWidth(1.6);
         border.stroke();
+        if self.selected.is_none() {
+            // A suggestion has no handles or toolbar. Any drag here must
+            // still start a free crop, including drags from a window edge.
+            let width = 344_f64.min(sw - 12.);
+            let left = (r.mid().x - width / 2.).clamp(6., (sw - width - 6.).max(6.));
+            let bottom = if y + h + 46. <= sh {
+                y + h + 8.
+            } else if y >= 46. {
+                y - 40.
+            } else {
+                sh - 64.
+            };
+            let label = rect(left.round(), bottom, width, 32.);
+            pill(label, 8., &bg);
+            text(
+                &format!(
+                    "窗口  {:.0} × {:.0} px    ·    单击选中    ·    拖动框选",
+                    w * self.area.scale,
+                    h * self.area.scale
+                ),
+                label,
+                &white,
+            );
+            return;
+        }
         let label = toolbar::dimensions(self, r);
         pill(label, 6., &bg);
         text(
@@ -347,7 +375,10 @@ impl Selection {
                 let p = clamp(p, r);
                 match self.tool {
                     Tool::Select if count == 2 => return Some(Tool::Copy),
-                    Tool::Select => self.moving = Some((p, r)),
+                    Tool::Select => {
+                        self.moving = Some((p, r));
+                        NSCursor::closedHandCursor().set();
+                    }
                     Tool::Erase => {
                         self.erasing = true;
                         self.marks.remove_last_matching(|m| m.hit(p))
@@ -378,6 +409,9 @@ impl Selection {
                 }
                 return None;
             }
+        }
+        if self.selected.is_none() {
+            self.picker.track(p);
         }
         self.marks = History::default();
         self.selected = None;
@@ -428,6 +462,9 @@ impl Selection {
         }
         if let Some(mark) = self.drag.as_mut() {
             if mark.tool == Tool::Select {
+                if self.picker.still_clicking(mark.a, p) {
+                    return;
+                }
                 mark.update(clamp(p, self.area.rect));
                 self.selected = Some(between(mark.a, mark.b))
             } else if let Some(r) = self.selected {
@@ -464,6 +501,10 @@ impl Selection {
             }
             return None;
         }
+        if let Some(window) = self.picker.take() {
+            self.selected = Some(window);
+            return None;
+        }
         let r = self.selected?;
         if r.size.width < 3. || r.size.height < 3. {
             self.selected = None;
@@ -481,6 +522,9 @@ impl Selection {
         }
         if self.drag.is_some() || self.moving.is_some() || self.resizing.is_some() || self.erasing {
             return;
+        }
+        if self.selected.is_none() && matches!(tool, Tool::Copy | Tool::Save) {
+            self.selected = self.picker.take();
         }
         let Some(r) = self.selected else { return };
         if self.tool == Tool::Watermark {
@@ -617,9 +661,7 @@ define_class!(
         #[unsafe(method(mouseDragged:))]
         fn moved(&self,e:&NSEvent){
             self.ivars().borrow_mut().moved(e.locationInWindow());
-            if let Some(drag) = self.ivars().borrow().resizing {
-                resize::set_cursor(drag.handle);
-            }
+            self.update_pointer(e.locationInWindow());
             self.sync_stamp();
             self.setNeedsDisplay(true)
         }
@@ -644,9 +686,12 @@ define_class!(
                     {
                         let mut s=self.ivars().borrow_mut();
                         if s.drag.is_some()||s.resizing.is_some()||s.moving.is_some(){return}
+                        s.picker.take();
                         s.selected=Some(s.area.rect);
                     }
-                    self.sync_stamp();self.setNeedsDisplay(true);return
+                    self.sync_stamp();
+                    if let Some(w)=self.window(){self.update_pointer(w.mouseLocationOutsideOfEventStream())}
+                    self.setNeedsDisplay(true);return
                 }
                 _=>return
             };
@@ -663,15 +708,32 @@ impl Canvas {
             resize::set_cursor(drag.handle);
             return;
         }
-        let hovered = s.selected.and_then(|r| toolbar::hit(&s, r, p));
-        if hovered.is_some() || s.scanning.is_some() || s.grip.is_some() || s.slider.is_some() {
+        if s.moving.is_some() {
+            NSCursor::closedHandCursor().set();
+            return;
+        }
+        if s.drag.is_some() || s.erasing {
+            NSCursor::crosshairCursor().set();
+            return;
+        }
+        let Some(r) = s.selected else {
+            if s.picker.track(p) {
+                self.setNeedsDisplay(true);
+            }
+            NSCursor::crosshairCursor().set();
+            return;
+        };
+        if s.grip.is_some() || s.slider.is_some() {
             NSCursor::arrowCursor().set();
-        } else if s.drag.is_none()
-            && s.moving.is_none()
-            && !s.erasing
-            && let Some(handle) = s.selected.and_then(|r| resize::hit(r, p))
-        {
+            return;
+        }
+        let hovered = toolbar::hit(&s, r, p);
+        if hovered.is_some() || s.scanning.is_some() {
+            NSCursor::arrowCursor().set();
+        } else if let Some(handle) = resize::hit(r, p) {
             resize::set_cursor(handle);
+        } else if s.tool == Tool::Select && inside(r, p) {
+            NSCursor::openHandCursor().set();
         } else {
             NSCursor::crosshairCursor().set();
         }
@@ -758,7 +820,12 @@ impl Canvas {
         self.sync_stamp();
     }
 }
-pub fn select(source: Image, area: Region, frame: NSRect) -> Result<Retained<Panel>> {
+pub fn select(
+    source: Image,
+    area: Region,
+    frame: NSRect,
+    picker: Picker,
+) -> Result<Retained<Panel>> {
     let source = Arc::new(source);
     let preview = bitmap(source.clone())?;
     let panel = Panel::make(frame, NSPopUpMenuWindowLevel);
@@ -768,6 +835,7 @@ pub fn select(source: Image, area: Region, frame: NSRect) -> Result<Retained<Pan
         screen: frame,
         area,
         selected: None,
+        picker,
         tool: Tool::Select,
         drag: None,
         moving: None,

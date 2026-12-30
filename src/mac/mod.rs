@@ -7,6 +7,7 @@ mod output;
 mod scroll_target;
 mod settings;
 mod ui;
+mod windows;
 
 use capture::Region;
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -103,7 +104,7 @@ fn begin() {
     std::thread::spawn(move || {
         let image = autoreleasepool(|_| capture::still(area));
         DispatchQueue::main().exec_async(move || {
-            match image.and_then(|i| ui::select(i, area, frame)) {
+            match image.and_then(|(i, picker)| ui::select(i, area, frame, picker)) {
                 Ok(panel) => STATE.with_borrow_mut(|s| s.overlay = Some(panel)),
                 Err(e) => done(Err(e)),
             }
@@ -263,7 +264,7 @@ fn action(id: isize) {
         },
         11 => settings::show(),
         10 => message(
-            "拖动四角的蓝点可同时调整宽高，拖动边上的蓝点可单独调整宽或高。工具栏按选区宽度显示一行或两行。点标注工具可展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制，下载按钮保存并复制。Esc 取消。\n\n高亮可突出多个区域。水印输入文字后回车确认。点击保存左边的大头针固定截图。贴图可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n点击文字扫描图标后可编辑识别结果。选中文字按 ⌘C 复制，或点「复制全部」。点旁边的二维码可复制扫码结果或打开网页。\n\n长图支持手动滚动和自动滚动。首次自动滚动需允许辅助功能，仅部分应用提供可操作的滚动条。长图和 GIF 点击「完成」保存并复制，也可以点「另存为…」选择文件名和目录。\n\n设置中可开启登录时自动启动。隐藏菜单栏图标后，重新打开应用即可进入设置。",
+            "唤起截图后，单击选中蓝框预览的窗口，或直接拖动自由框选。选区内部显示手形时可拖动移动，拖动任意一条边或四角可缩放。点标注工具可展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制，下载按钮保存并复制。Esc 取消。\n\n高亮可突出多个区域。水印输入文字后回车确认。点击保存左边的大头针固定截图。贴图可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n点击文字扫描图标后可编辑识别结果。选中文字按 ⌘C 复制，或点「复制全部」。点旁边的二维码可复制扫码结果或打开网页。\n\n长图支持手动滚动和自动滚动。首次自动滚动需允许辅助功能，仅部分应用提供可操作的滚动条。长图和 GIF 点击「完成」保存并复制，也可以点「另存为…」选择文件名和目录。\n\n设置中可开启登录时自动启动。隐藏菜单栏图标后，重新打开应用即可进入设置。",
         ),
         _ => {}
     }

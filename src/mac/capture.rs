@@ -1,6 +1,6 @@
 //! ScreenCaptureKit stays off the UI thread. Screen frames cross the boundary
 //! as owned RGB buffers. Slow consumers cannot build up an unbounded queue.
-use super::frame_queue;
+use super::{frame_queue, windows};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::{
@@ -167,7 +167,7 @@ fn pixels(sample: &CMSampleBuffer) -> Result<Option<Image>> {
     }
 }
 
-pub fn still(area: Region) -> Result<Image> {
+pub fn still(area: Region) -> Result<(Image, windows::Picker)> {
     let filter = filter(area.display, false)?;
     let config = configuration(area, false);
     let (tx, rx) = mpsc::channel();
@@ -185,8 +185,12 @@ pub fn still(area: Region) -> Result<Image> {
             Some(&done),
         )
     };
-    rx.recv_timeout(Duration::from_secs(8))
-        .map_err(|_| "获取屏幕画面超时".to_string())?
+    // Query once while the screenshot is in flight, before our own overlay exists.
+    let picker = windows::snapshot(area.display);
+    let image = rx
+        .recv_timeout(Duration::from_secs(8))
+        .map_err(|_| "获取屏幕画面超时".to_string())??;
+    Ok((image, picker))
 }
 
 struct OutputState {
