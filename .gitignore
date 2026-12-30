@@ -1,3 +1,13 @@
 /target
 /dist
 .DS_Store
+
+# Signing credentials are kept outside the checkout.
+*.p12
+*.pfx
+*.key
+*.pem
+*.keychain*
+password.txt
+
+__pycache__/

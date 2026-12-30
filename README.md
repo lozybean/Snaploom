@@ -1,14 +1,30 @@
 # Snaploom
 
-一款使用 Rust、AppKit 和 ScreenCaptureKit 的 macOS 菜单栏截图工具。支持 macOS 14 及以上版本，提供 Apple 芯片与 Intel 双架构测试包。
+一款使用 Rust、AppKit 和 ScreenCaptureKit 的 macOS 菜单栏截图工具。支持 macOS 14 及以上版本，安装映像同时包含 Apple 芯片与 Intel 版本。
 
-## 第一次使用
+## 安装与升级
 
-1. 解压应用包，把 `Snaploom.app` 移到「应用程序」，然后启动。应用在菜单栏显示取景框图标，没有 Dock 图标或主窗口。
-2. 按 `Control + Option + A`。首次使用时，在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 Snaploom。新版系统的选项叫「屏幕与系统音频录制」。按系统提示退出并重新打开。
-3. 拖动框选，按回车复制，在其他应用里粘贴。要保留 PNG，选择「保存」。所有文件都保存在 `~/Pictures/Snaploom`，可以从菜单栏打开该文件夹。
+1. 打开 `Snaploom-0.1.1-macOS.dmg`。如已在使用旧版本，先从菜单栏退出 Snaploom。
+2. 把 `Snaploom.app` 拖到 `Applications`，升级时选择「替换」。推出磁盘映像，始终从「应用程序」打开。应用在菜单栏显示取景框图标，没有 Dock 图标或主窗口。
+3. 首次按 `Control + Option + A`，在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 Snaploom。新版系统的选项叫「屏幕与系统音频录制」。按提示退出并重新打开。
+4. 框选后按回车复制，或点击「保存」导出 PNG。保存位置为 `~/Pictures/Snaploom`，可从菜单栏打开该文件夹。
 
-**测试包说明**　预编译包在 Linux 上交叉编译，通过系统框架的链接描述生成 Mach-O 文件。它只有本地临时签名，没有 Apple Developer ID 证书或公证。已核对代码页和资源校验值，尚未在 macOS 上启动实测。若系统拒绝打开，建议使用下方的本机构建方式。
+本版本使用个人自签名，未经 Apple Developer ID 签名和公证。若 macOS 拦截，先核实软件来源，再到「系统设置 → 隐私与安全性」查看针对该应用的「仍要打开」选项。安装无需导入私钥或授予证书系统信任。
+
+### 录屏授权能否沿用
+
+0.1.0 使用临时签名，首次升级到 0.1.1 可能需要再次授权。自 0.1.1 起，应用的指定要求（Designated Requirement）同时匹配应用标识 `local.snaploom.capture` 和签名证书指纹。新版本即使可执行文件内容变化，也会沿用这两个身份条件。更换证书、使用另一份应用副本、重置隐私设置或 macOS 的周期性提醒仍可能触发确认。
+
+应用和磁盘映像使用同一张个人证书 `Snaploom Personal Code Signing`，有效期至 2046 年 12 月 30 日（UTC）。证书 SHA-256 指纹为 `5DFB9D3C32ED876543DABCDB631479D513A10A652722BBD7E386ED35E627685C`。
+
+可以在 Mac 上检查已安装应用的完整性和指定要求。
+
+```sh
+codesign --verify --strict --all-architectures --verbose=2 /Applications/Snaploom.app
+codesign -d -r- /Applications/Snaploom.app
+```
+
+第二条命令应显示 `local.snaploom.capture` 和证书标识 `92DA0D779858040E26FC66D36EFD325AA5BA41A0`。Apple 在指定要求中使用证书的 SHA-1 标识，应用签名摘要采用 SHA-256。
 
 ## 操作
 
@@ -33,18 +49,25 @@
 - 长图每秒最多采集 5 帧，保存已确认的条带与最后一屏。追加后的上限为 3600 万像素，最长 5 分钟，达到限制时自动导出当前结果。仅 RGB 像素数据在 3600 万像素时约占 103 MiB，运行时还会有系统缓冲区、贴图和预览的开销。
 - 应用不联网、不上传画面、不采集麦克风或系统音频，也不需要辅助功能权限。复制动作写入系统剪贴板，贴图保留在内存中。文件先写入输出目录内的隐藏临时文件，保存完成后改名。取消录制会删除临时文件，异常退出可能留下 `.part` 文件。
 
-## 在自己的 Mac 上构建
+## 从源码发布更新
 
-需要 Rust 1.89 或更新版本以及带 macOS 14 以上 SDK 的 Xcode 命令行工具。可用 `xcode-select --install` 安装命令行工具，Rust 安装说明见 [rustup.rs](https://rustup.rs/)。首次构建需要联网下载 Cargo 依赖。
+只有发布新版本的人需要签名私钥。请将加密的 `Snaploom-Personal.p12` 离线备份，将口令另存到密码管理器。不要把私钥或口令放进源码、安装映像或聊天消息。只有证书指纹随源码提供。如果遗失私钥，需要更换身份，系统可能要求重新授权。
 
-在终端进入解压后的源码目录，执行
+### 在自己的 Mac 上构建
+
+准备 Rust 1.89 或更新版本，以及带 macOS 14 以上 SDK 的 Xcode 命令行工具。可用 `xcode-select --install` 安装命令行工具，Rust 安装说明见 [rustup.rs](https://rustup.rs/)。首次构建需要联网下载 Cargo 依赖。
+
+在「钥匙串访问」中将个人备份导入登录钥匙串，输入备份口令。在终端进入源码目录执行 `bash build.command`。脚本会测试、构建当前架构的应用，按固定证书标识签名并核对签名证书，然后在 `dist/` 生成已签名的 DMG。原身份不可用时构建会停止，不会回退到临时签名。无需安装额外的系统根证书。
+
+### 已组装应用的签名与升级检查
+
+提供 Python 3.10+、OpenSSL 3 和 [rcodesign](https://github.com/indygreg/apple-platform-rs) 0.29 的离线签名流程。将原始个人备份和口令文件放在源码外的受限目录（目录权限 700，两个文件均为 600）。下例中的目录名称可自行调整。测试会复制一份应用修改版本号，在副本上重签并验证各架构的身份，再测试缺失密钥和错误标识是否被拒绝。
 
 ```sh
-bash build.command
+python3 signing/sign.py dist/Snaploom.app --identity-dir "$HOME/.snaploom-signing"
+python3 signing/test_upgrade.py dist/Snaploom.app --identity-dir "$HOME/.snaploom-signing"
 ```
 
-脚本会运行核心测试、生成当前 Mac 架构的优化构建，并用本机的 `codesign` 进行临时签名和校验。产物为 `dist/Snaploom.app`。先退出旧版本再替换应用，重新构建后系统可能要求再次授权。日常运行无需安装 Rust。
+## 验证范围
 
-## 验证
-
-`cargo test --locked --lib` 可在 macOS 或 Linux 上验证 BGRA 转换、裁剪、长图对齐和 GIF 编解码。启动、系统权限、全局热键、Retina 坐标以及实际 CPU 和内存占用需要在 Mac 上验证。建议先截一张含文字的图片，再测试一页静态文档、一次短 GIF 和一次取消录制。可用「活动监视器」观察停止录制并关闭贴图后的资源占用。
+本次双架构包由 Linux 交叉编译生成。已校验应用与 DMG 的签名内容，读取磁盘映像并比对提取后的应用，完成模拟升级测试。可用 `cargo test --locked --lib` 复测像素转换、裁剪、长图拼接和 GIF 编码。尚未在 Mac 上实测双击安装、Gatekeeper 提示与录屏授权沿用。签名身份一致不能保证系统永远不再提示。

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run on the destination Mac. No administrator privileges are needed.
+# Run on the destination Mac. The original signing identity must be in Keychain.
 set -euo pipefail
 cd "$(dirname "$0")"
 if [[ "$(uname -s)" != Darwin ]]; then
@@ -15,17 +15,46 @@ if ! command -v cargo >/dev/null; then
     echo "需要 Rust 1.89 或更新版本。安装说明见 https://rustup.rs/" >&2
     exit 1
 fi
+bundle_id=local.snaploom.capture
+identity="$(cat signing/certificate.sha1)"
+expected="$(cat signing/certificate.sha256)"
+[[ "$identity" =~ ^[A-F0-9]{40}$ && "$expected" =~ ^[A-F0-9]{64}$ ]] || exit 1
+if ! security find-identity -p codesigning | grep -F "$identity" >/dev/null; then
+    echo "钥匙串缺少原有个人签名和私钥。请先导入个人备份。为保留升级身份，已停止构建。" >&2
+    exit 1
+fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CARGO_TARGET_DIR="$PWD/target"
 cargo test --locked --lib
 cargo build --locked --release --bin snaploom
-app="$PWD/dist/Snaploom.app"
+mkdir -p dist
+stage="$(mktemp -d "$PWD/dist/.package.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage/volume"
+app="$stage/volume/Snaploom.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 target/release/snaploom "$app/Contents/MacOS/Snaploom"
 install -m 644 resources/Info.plist "$app/Contents/Info.plist"
 install -m 644 resources/Snaploom.icns "$app/Contents/Resources/Snaploom.icns"
-plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - --timestamp=none "$app"
-codesign --verify --strict --verbose=2 "$app"
-echo "已生成 $app"
-echo "请把 Snaploom.app 移到「应用程序」文件夹，再打开并授予录屏权限。"
+plist="$app/Contents/Info.plist"
+plutil -lint "$plist"
+[[ "$(plutil -extract CFBundleIdentifier raw "$plist")" == "$bundle_id" ]]
+version="$(plutil -extract CFBundleShortVersionString raw "$plist")"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+requirement="identifier \"$bundle_id\" and certificate leaf = H\"$identity\""
+codesign --force --sign "$identity" --timestamp=none --options runtime \
+    --requirements "=designated => $requirement" "$app"
+codesign --verify --all-architectures --strict --verbose=2 -R="$requirement" "$app"
+(cd "$stage" && codesign -d --extract-certificates "$app")
+actual="$(shasum -a 256 "$stage/codesign0" | awk '{print toupper($1)}')"
+[[ "$actual" == "$expected" ]] || { echo "签名身份异常，已停止打包。" >&2; exit 1; }
+ln -s /Applications "$stage/volume/Applications"
+install -m 644 resources/Install.txt "$stage/volume/安装说明.txt"
+install -m 644 THIRD-PARTY.txt "$stage/volume/THIRD-PARTY.txt"
+dmg="Snaploom-$version-macOS-$(uname -m).dmg"
+hdiutil create -quiet -fs HFS+ -volname Snaploom -srcfolder "$stage/volume" -format UDZO "$stage/$dmg"
+codesign --force --sign "$identity" --identifier "$bundle_id.dmg" --timestamp=none "$stage/$dmg"
+codesign --verify --verbose=2 -R="certificate leaf = H\"$identity\"" "$stage/$dmg"
+hdiutil verify "$stage/$dmg"
+mv -f "$stage/$dmg" "dist/$dmg"
+echo "已生成 $PWD/dist/$dmg"
