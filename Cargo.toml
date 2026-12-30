@@ -1,6 +1,6 @@
 [package]
 name = "snaploom"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -31,7 +31,7 @@ objc2-vision = { version = "0.3", default-features = false, features = [
 ]}
 objc2-app-kit = {version = "0.3", default-features=false, features = [
  "std", "libc", "block2", "objc2-core-foundation", "objc2-core-graphics",
- "NSScrollView", "NSSavePanel", "objc2-uniform-type-identifiers", "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSView", "NSTrackingArea", "NSShadow", "NSTextField", "NSText", "NSTextView", "NSTextFieldCell",
+ "NSScrollView", "NSSavePanel", "objc2-uniform-type-identifiers", "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSView", "NSTrackingArea", "NSShadow", "NSTextField", "NSText", "NSTextView", "NSTextInputClient", "NSWindowRestoration", "NSTextFieldCell",
  "NSScreen", "NSRunningApplication", "NSEvent", "NSGraphics", "NSGraphicsContext",
  "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
  "NSImage", "NSButton", "NSControl", "NSCell", "NSButtonCell", "NSAlert",

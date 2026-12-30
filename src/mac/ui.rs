@@ -1,8 +1,10 @@
 mod annotation;
 mod live;
+mod ocr_result;
 mod qr;
 pub(super) mod receipt;
 mod recognize;
+mod resize;
 pub(super) use live::LiveUI;
 mod toolbar;
 use super::{Region, STATE, main_thread};
@@ -200,7 +202,7 @@ struct Selection {
     tool: Tool,
     drag: Option<Mark>,
     moving: Option<(NSPoint, NSRect)>,
-    resizing: Option<(i8, i8, NSRect)>,
+    resizing: Option<resize::Drag>,
     erasing: bool,
     scanning: Option<Arc<recognize::Input>>,
     notice: Option<&'static str>,
@@ -213,29 +215,6 @@ struct Selection {
     stamp_text: String,
     stamp_field: Option<Retained<NSTextField>>,
     editor: Option<(NSPoint, Retained<NSTextField>)>,
-}
-fn handles(r: NSRect) -> impl Iterator<Item = (i8, i8, NSPoint)> {
-    [
-        (-1, -1),
-        (0, -1),
-        (1, -1),
-        (-1, 0),
-        (1, 0),
-        (-1, 1),
-        (0, 1),
-        (1, 1),
-    ]
-    .into_iter()
-    .map(move |(x, y)| {
-        (
-            x,
-            y,
-            NSPoint::new(
-                r.origin.x + (1 + x) as f64 * r.size.width / 2.,
-                r.origin.y + (1 + y) as f64 * r.size.height / 2.,
-            ),
-        )
-    })
 }
 impl Selection {
     fn style(&self) -> Style {
@@ -315,7 +294,7 @@ impl Selection {
         );
         if self.drag.is_none() && self.moving.is_none() && self.resizing.is_none() && !self.erasing
         {
-            for (_, _, p) in handles(r) {
+            for (_, p) in resize::handles(r) {
                 let dot =
                     NSBezierPath::bezierPathWithOvalInRect(rect(p.x - 4.5, p.y - 4.5, 9., 9.));
                 blue.setFill();
@@ -355,13 +334,13 @@ impl Selection {
                 }
                 return None;
             }
-            if self.tool == Tool::Watermark {
-                self.commit_stamp();
+            if let Some(handle) = resize::hit(r, p) {
+                self.resizing = Some(resize::Drag::new(handle, r, p));
+                resize::set_cursor(handle);
                 return None;
             }
-            if let Some((x, y, _)) = handles(r).find(|(_, _, a)| (a.x - p.x).hypot(a.y - p.y) <= 6.)
-            {
-                self.resizing = Some((x, y, r));
+            if self.tool == Tool::Watermark {
+                self.commit_stamp();
                 return None;
             }
             if inside(r, p) {
@@ -428,21 +407,8 @@ impl Selection {
             }
             return;
         }
-        if let Some((hx, hy, initial)) = self.resizing {
-            let p = clamp(p, self.area.rect);
-            let (mut x, mut y) = (initial.origin.x, initial.origin.y);
-            let (mut right, mut top) = (x + initial.size.width, y + initial.size.height);
-            if hx < 0 {
-                x = p.x.min(right - 3.)
-            } else if hx > 0 {
-                right = p.x.max(x + 3.)
-            }
-            if hy < 0 {
-                y = p.y.min(top - 3.)
-            } else if hy > 0 {
-                top = p.y.max(y + 3.)
-            }
-            self.selected = Some(rect(x, y, right - x, top - y));
+        if let Some(drag) = self.resizing {
+            self.selected = Some(drag.update(p, self.area.rect));
             return;
         }
         if let Some((anchor, initial)) = self.moving {
@@ -622,8 +588,8 @@ define_class!(
         fn accepts(&self)->bool{true}
         #[unsafe(method(acceptsFirstMouse:))]
         fn first(&self,_:*mut NSEvent)->bool{true}
-        #[unsafe(method(resetCursorRects))]
-        fn cursor(&self){self.addCursorRect_cursor(self.bounds(),&NSCursor::crosshairCursor());}
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor(&self,e:&NSEvent){self.update_pointer(e.locationInWindow())}
         #[unsafe(method(drawRect:))]
         fn draw(&self,_:NSRect){
             if let Ok(s)=self.ivars().try_borrow(){s.draw(self.bounds())}
@@ -647,23 +613,21 @@ define_class!(
             }
         }
         #[unsafe(method(mouseMoved:))]
-        fn hover(&self,e:&NSEvent){
-            let Ok(mut s)=self.ivars().try_borrow_mut() else{return};
-            let hovered=s.selected.and_then(|r|toolbar::hit(&s,r,e.locationInWindow()));
-            if hovered.is_some(){NSCursor::arrowCursor().set()}else{NSCursor::crosshairCursor().set()}
-            let next=match hovered{Some(toolbar::Hit::Button(t))=>Some(t),_=>None};
-            if s.hover!=next{s.hover=next;self.setNeedsDisplay(true)}
-        }
+        fn hover(&self,e:&NSEvent){self.update_pointer(e.locationInWindow())}
         #[unsafe(method(mouseDragged:))]
         fn moved(&self,e:&NSEvent){
             self.ivars().borrow_mut().moved(e.locationInWindow());
+            if let Some(drag) = self.ivars().borrow().resizing {
+                resize::set_cursor(drag.handle);
+            }
             self.sync_stamp();
             self.setNeedsDisplay(true)
         }
         #[unsafe(method(mouseUp:))]
         fn up(&self,e:&NSEvent){
             let action=self.ivars().borrow_mut().up(e.locationInWindow());
-            self.respond(action)
+            self.respond(action);
+            self.update_pointer(e.locationInWindow())
         }
         #[unsafe(method(rightMouseDown:))]
         fn right(&self,_:&NSEvent){self.respond(Some(Tool::Cancel))}
@@ -691,6 +655,35 @@ define_class!(
     }
 );
 impl Canvas {
+    fn update_pointer(&self, p: NSPoint) {
+        let Ok(mut s) = self.ivars().try_borrow_mut() else {
+            return;
+        };
+        if let Some(drag) = s.resizing {
+            resize::set_cursor(drag.handle);
+            return;
+        }
+        let hovered = s.selected.and_then(|r| toolbar::hit(&s, r, p));
+        if hovered.is_some() || s.scanning.is_some() || s.grip.is_some() || s.slider.is_some() {
+            NSCursor::arrowCursor().set();
+        } else if s.drag.is_none()
+            && s.moving.is_none()
+            && !s.erasing
+            && let Some(handle) = s.selected.and_then(|r| resize::hit(r, p))
+        {
+            resize::set_cursor(handle);
+        } else {
+            NSCursor::crosshairCursor().set();
+        }
+        let next = match hovered {
+            Some(toolbar::Hit::Button(tool)) => Some(tool),
+            _ => None,
+        };
+        if s.hover != next {
+            s.hover = next;
+            self.setNeedsDisplay(true);
+        }
+    }
     fn read_stamp(&self) {
         let Ok(mut s) = self.ivars().try_borrow_mut() else {
             return;
@@ -797,8 +790,9 @@ pub fn select(source: Image, area: Region, frame: NSRect) -> Result<Retained<Pan
     panel.setContentView(Some(&view));
     panel.setAcceptsMouseMovedEvents(true);
     let opts = NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::CursorUpdate
         | NSTrackingAreaOptions::InVisibleRect
-        | NSTrackingAreaOptions::ActiveAlways;
+        | NSTrackingAreaOptions::ActiveInKeyWindow;
     let tracking = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
             NSTrackingArea::alloc(),
@@ -812,6 +806,7 @@ pub fn select(source: Image, area: Region, frame: NSRect) -> Result<Retained<Pan
     panel.makeFirstResponder(Some(&view));
     panel.makeKeyAndOrderFront(None);
     panel.orderFrontRegardless();
+    view.update_pointer(panel.mouseLocationOutsideOfEventStream());
     Ok(panel)
 }
 // All pins float, drag and resize. There is no second pin state to manage.

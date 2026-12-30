@@ -1,7 +1,7 @@
 //! QR and text recognition share a serial queue and the selection's lifetime.
 //! A cancelled selection cannot overwrite the clipboard or show a late result.
 use super::*;
-use crate::mac::{clipboard, dismiss, done};
+use crate::mac::{dismiss, done};
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::autoreleasepool;
 use objc2_core_graphics::CGImage;
@@ -81,13 +81,7 @@ fn complete(job: Weak<Input>, result: Result<Output>) {
     drop(view);
     dismiss();
     match result {
-        Ok(Output::Text(text)) => {
-            let copied = clipboard::copy_text(&text);
-            if copied.is_ok() {
-                receipt::copied_text(screen);
-            }
-            done(copied);
-        }
+        Ok(Output::Text(text)) => done(ocr_result::show(&text, screen)),
         Ok(Output::Codes(codes)) => done(qr::present(&codes)),
         Err(_) => unreachable!(),
     }

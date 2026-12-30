@@ -38,7 +38,7 @@ const BUTTONS: [(Tool, &str); 21] = [
     (Mosaic, "马赛克与模糊"),
     (Spotlight, "高亮"),
     (Watermark, "水印"),
-    (Ocr, "提取并复制文字"),
+    (Ocr, "识别文字"),
     (Qr, "识别二维码"),
     (Scroll, "滚动长截图"),
     (Gif, "录制 GIF"),

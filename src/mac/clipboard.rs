@@ -37,7 +37,7 @@ fn write(board: &NSPasteboard, item: &NSPasteboardItem) -> Result<()> {
 
 fn write_text(board: &NSPasteboard, text: &str) -> Result<String> {
     if text.trim().is_empty() {
-        return Err("未识别到文字".into());
+        return Err("没有可复制的文字".into());
     }
     let data = NSPasteboardItem::new();
     if !data.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
