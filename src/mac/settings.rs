@@ -1,7 +1,8 @@
-use super::{STATE, hotkey, main_thread, ui::rect};
+use super::{STATE, hotkey, login, main_thread, ui::rect};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
 use objc2_app_kit::*;
 use objc2_foundation::*;
+use objc2_service_management::SMAppServiceStatus as LoginStatus;
 use snaploom::shortcut::{ALT, CMD, CTRL, SHIFT, Shortcut};
 use std::cell::{Cell, OnceCell};
 
@@ -29,6 +30,7 @@ pub fn show() {
     WINDOW.with(|slot| {
         let window = slot.get_or_init(Preferences::create);
         window.update(false, HELP);
+        window.refresh_login();
         NSApplication::sharedApplication(main_thread()).activate();
         window.center();
         window.makeKeyAndOrderFront(None);
@@ -49,6 +51,8 @@ pub fn intercept() -> bool {
 struct Elements {
     button: Retained<NSButton>,
     info: Retained<NSTextField>,
+    login: Retained<NSButton>,
+    login_hint: Retained<NSTextField>,
 }
 #[derive(Default)]
 struct State {
@@ -78,6 +82,23 @@ define_class!(
             NSUserDefaults::standardUserDefaults().setBool_forKey(b.state()!=NSControlStateValueOn,ns_string!("hideStatusIcon"));
             self.update(false,HELP);
         }
+        #[unsafe(method(becomeKeyWindow))]
+        fn became_key(&self) {
+            unsafe { let _: () = msg_send![super(self), becomeKeyWindow]; }
+            self.refresh_login();
+        }
+        #[unsafe(method(toggleLogin:))]
+        fn toggle_login(&self,b:&NSButton) {
+            self.update(false,HELP);
+            let result = login::set_enabled(b.state() == NSControlStateValueOn);
+            self.refresh_login();
+            if let Err(e) = result { super::message(&e) }
+        }
+        #[unsafe(method(manageLogin:))]
+        fn manage_login(&self,_:&NSButton) {
+            self.update(false,HELP);
+            login::manage();
+        }
         #[unsafe(method(quitNow:))]
         fn quit(&self,_:&NSButton){super::action(9)}
         #[unsafe(method(sendEvent:))]
@@ -100,6 +121,24 @@ define_class!(
     }
 );
 impl Preferences {
+    fn refresh_login(&self) {
+        let Some(v) = self.ivars().views.get() else {
+            return;
+        };
+        let status = login::status();
+        v.login.setState(if status == LoginStatus::Enabled {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        let hint = match status {
+            LoginStatus::Enabled => "登录后在后台运行，退出应用不会关闭此设置。",
+            LoginStatus::NotRegistered => "开启后，登录这台 Mac 时自动在后台运行。",
+            LoginStatus::RequiresApproval => "需要系统批准，请在「登录项」中允许 Snaploom。",
+            _ => "登录项不可用，请从「应用程序」打开 Snaploom。",
+        };
+        v.login_hint.setStringValue(&NSString::from_str(hint));
+    }
     fn update(&self, editing: bool, message: &str) {
         self.ivars().editing.set(editing);
         let Some(v) = self.ivars().views.get() else {
@@ -129,7 +168,7 @@ impl Preferences {
         let this = Self::alloc(mtm).set_ivars(State::default());
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let window: Retained<Self> = unsafe {
-            msg_send![super(this),initWithContentRect:rect(0.,0.,442.,282.),styleMask:style,backing:NSBackingStoreType::Buffered,defer:false]
+            msg_send![super(this),initWithContentRect:rect(0.,0.,442.,358.),styleMask:style,backing:NSBackingStoreType::Buffered,defer:false]
         };
         unsafe { window.setReleasedWhenClosed(false) }
         window.setTitle(ns_string!("Snaploom 设置"));
@@ -151,7 +190,7 @@ impl Preferences {
             content.addSubview(&field);
             field
         };
-        label("截图快捷键", 24., 237., 16., true);
+        label("截图快捷键", 24., 313., 16., true);
         let button = |title: &str, selector, frame| {
             let b = unsafe {
                 NSButton::buttonWithTitle_target_action(
@@ -165,9 +204,9 @@ impl Preferences {
             content.addSubview(&b);
             b
         };
-        label("唤起截图", 25., 193., 14., false);
-        let trigger = button("", sel!(chooseKey:), rect(222., 189., 196., 32.));
-        let info = label(HELP, 25., 153., 12., false);
+        label("唤起截图", 25., 269., 14., false);
+        let trigger = button("", sel!(chooseKey:), rect(222., 265., 196., 32.));
+        let info = label(HELP, 25., 229., 12., false);
         info.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let show = unsafe {
             NSButton::checkboxWithTitle_target_action(
@@ -177,17 +216,34 @@ impl Preferences {
                 mtm,
             )
         };
-        show.setFrame(rect(24., 111., 390., 26.));
+        show.setFrame(rect(24., 187., 390., 26.));
         show.setState(if hidden() { 0 } else { 1 });
         content.addSubview(&show);
         let hint = label(
             "隐藏后，仍可用快捷键截图。重新打开应用即可进入设置。",
             25.,
-            84.,
+            160.,
             12.,
             false,
         );
         hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let login = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                ns_string!("登录时自动启动 Snaploom"),
+                Some(&window),
+                Some(sel!(toggleLogin:)),
+                mtm,
+            )
+        };
+        login.setFrame(rect(24., 111., 244., 26.));
+        content.addSubview(&login);
+        button(
+            "管理登录项…",
+            sel!(manageLogin:),
+            rect(282., 108., 136., 32.),
+        );
+        let login_hint = label("", 25., 84., 12., false);
+        login_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
         button(
             "恢复默认快捷键",
             sel!(resetKeys:),
@@ -197,6 +253,8 @@ impl Preferences {
         let _ = window.ivars().views.set(Elements {
             button: trigger,
             info,
+            login,
+            login_hint,
         });
         window
     }

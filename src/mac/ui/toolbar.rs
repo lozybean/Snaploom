@@ -14,18 +14,19 @@ pub enum Tool {
     Mosaic,
     Spotlight,
     Watermark,
-    Pin,
+    Ocr,
     Qr,
     Scroll,
     Gif,
     Undo,
     Redo,
+    Pin,
     Save,
     Cancel,
     Copy,
 }
 use Tool::*;
-const BUTTONS: [(Tool, &str); 20] = [
+const BUTTONS: [(Tool, &str); 21] = [
     (Box, "矩形"),
     (Oval, "椭圆"),
     (Line, "直线"),
@@ -37,12 +38,13 @@ const BUTTONS: [(Tool, &str); 20] = [
     (Mosaic, "马赛克与模糊"),
     (Spotlight, "高亮"),
     (Watermark, "水印"),
-    (Pin, "固定到屏幕"),
+    (Ocr, "提取并复制文字"),
     (Qr, "识别二维码"),
     (Scroll, "滚动长截图"),
     (Gif, "录制 GIF"),
     (Undo, "撤销  ⌘Z"),
     (Redo, "重做  ⇧⌘Z"),
+    (Pin, "固定到屏幕"),
     (Save, "保存并复制"),
     (Cancel, "取消  Esc"),
     (Copy, "复制  ↩"),
@@ -108,38 +110,91 @@ impl Style {
     }
 }
 
-fn separator(t: Tool) -> bool {
-    matches!(t, Mosaic | Qr | Undo)
+// Keep the action row and its hit targets in the same order as the wide bar.
+// The shape depends on the crop, not on the selected tool or its submenu.
+const TOOLS: usize = Watermark as usize;
+const OUTPUTS: usize = BUTTONS.len() + 1 - Pin as usize;
+const SINGLE: f64 = 44.;
+const DOUBLE: f64 = 82.;
+const STEP: f64 = 38.;
+const GRIP: f64 = 26.;
+const PAD: f64 = 7.;
+const DIVIDER: f64 = 9.;
+const WIDE: f64 = STEP * BUTTONS.len() as f64 + GRIP + PAD + 4. * DIVIDER;
+const NARROW: f64 = STEP * TOOLS as f64 + GRIP + PAD + DIVIDER;
+
+fn separator(tool: Tool, stacked: bool) -> bool {
+    matches!(tool, Mosaic | Undo | Pin) || (!stacked && tool == Ocr)
 }
+
 fn bar(s: &Selection, r: NSRect) -> NSRect {
     let screen = s.screen.size;
-    let width = (38. * BUTTONS.len() as f64 + 60.).min(screen.width - 12.);
-    let y = if r.origin.y >= 58. {
-        r.origin.y - 54.
-    } else if r.max().y + 60. < screen.height {
+    let available = (screen.width - 12.).max(1.);
+    let stacked = r.size.width.min(available) < WIDE;
+    let (width, height) = if stacked {
+        (NARROW.min(available), DOUBLE)
+    } else {
+        (WIDE, SINGLE)
+    };
+    let below = r.origin.y;
+    let above = screen.height - r.max().y;
+    // Allow a parameter row to unfold without moving the toolbar.
+    let needed = height + 16.;
+    let y = if below >= needed + 54. || (below >= needed && above < needed + 54.) {
+        below - height - 10.
+    } else if above >= needed {
         r.max().y + 10.
+    } else if above > below {
+        screen.height - height - 8.
     } else {
         8.
     };
-    let p = s.bar_pos.unwrap_or(NSPoint::new(r.max().x - width, y));
+    let x = if r.size.width < width {
+        r.mid().x - width / 2.
+    } else {
+        r.max().x - width
+    };
+    let p = s.bar_pos.unwrap_or(NSPoint::new(x.round(), y));
     rect(
         p.x.clamp(6., (screen.width - 6. - width).max(6.)),
-        p.y.clamp(6., (screen.height - 50.).max(6.)),
+        p.y.clamp(6., (screen.height - 6. - height).max(6.)),
         width,
-        44.,
+        height,
     )
 }
+
 fn cells(bar: NSRect) -> impl Iterator<Item = (Tool, &'static str, NSRect)> {
-    let mut x = bar.origin.x + 26.;
-    let step = (bar.size.width - 60.) / BUTTONS.len() as f64;
-    BUTTONS.into_iter().map(move |(tool, name)| {
-        if separator(tool) {
-            x += 9.
-        }
-        let r = rect(x, bar.origin.y + 6., step, 32.);
-        x += step;
-        (tool, name, r)
-    })
+    let stacked = bar.size.height == DOUBLE;
+    let width = bar.size.width - GRIP - PAD;
+    let mut x = bar.origin.x + GRIP;
+    let mut y = bar.max().y - 38.;
+    // Pin, save, cancel and copy keep the same offsets from the right edge
+    // across both layouts. Share any extra room among the other actions.
+    let output_step = STEP.min((width - 2. * DIVIDER) / (BUTTONS.len() - TOOLS) as f64);
+    let mut step = if stacked {
+        (width - DIVIDER) / TOOLS as f64
+    } else {
+        STEP
+    };
+    BUTTONS
+        .into_iter()
+        .enumerate()
+        .map(move |(i, (tool, name))| {
+            if stacked && i == TOOLS {
+                x = bar.origin.x + GRIP;
+                y = bar.origin.y + 6.;
+                step = (width - 2. * DIVIDER - output_step * OUTPUTS as f64)
+                    / (BUTTONS.len() - TOOLS - OUTPUTS) as f64;
+            } else if stacked && tool == Pin {
+                step = output_step;
+            }
+            if separator(tool, stacked) {
+                x += DIVIDER;
+            }
+            let cell = rect(x.round(), y, (x + step).round() - x.round(), 32.);
+            x += step;
+            (tool, name, cell)
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +222,7 @@ impl OptionItem {
 
 struct Submenu {
     frame: NSRect,
-    anchor: f64,
+    anchor: Option<f64>,
     below: bool,
     items: Vec<(OptionItem, NSRect)>,
 }
@@ -236,7 +291,8 @@ fn submenu(s: &Selection, r: NSRect) -> Option<Submenu> {
         .collect();
     Some(Submenu {
         frame,
-        anchor,
+        // In two rows the lower edge belongs to actions, not annotations.
+        anchor: (!below || tray.size.height == SINGLE).then_some(anchor),
         below,
         items,
     })
@@ -272,7 +328,7 @@ fn track(cell: NSRect) -> NSRect {
 pub(super) fn hit(s: &Selection, r: NSRect, p: NSPoint) -> Option<Hit> {
     let tray = bar(s, r);
     if inside(tray, p) {
-        if p.x < tray.origin.x + 26. {
+        if p.x < tray.origin.x + GRIP {
             return Some(Hit::Grip(NSPoint::new(
                 p.x - tray.origin.x,
                 p.y - tray.origin.y,
@@ -313,20 +369,20 @@ fn draw_options(m: &Submenu, s: &Selection) {
     use OptionItem::*;
     let style = s.style();
     plate(m.frame);
-    let y = if m.below {
-        m.frame.max().y - 1.
-    } else {
-        m.frame.origin.y + 1.
-    };
-    let x = m
-        .anchor
-        .clamp(m.frame.origin.x + 14., m.frame.max().x - 14.);
-    let arrow = NSBezierPath::bezierPath();
-    arrow.moveToPoint(NSPoint::new(x - 8., y));
-    arrow.lineToPoint(NSPoint::new(x, y + if m.below { 7. } else { -7. }));
-    arrow.lineToPoint(NSPoint::new(x + 8., y));
-    NSColor::whiteColor().setFill();
-    arrow.fill();
+    if let Some(anchor) = m.anchor {
+        let y = if m.below {
+            m.frame.max().y - 1.
+        } else {
+            m.frame.origin.y + 1.
+        };
+        let x = anchor.clamp(m.frame.origin.x + 14., m.frame.max().x - 14.);
+        let arrow = NSBezierPath::bezierPath();
+        arrow.moveToPoint(NSPoint::new(x - 8., y));
+        arrow.lineToPoint(NSPoint::new(x, y + if m.below { 7. } else { -7. }));
+        arrow.lineToPoint(NSPoint::new(x + 8., y));
+        NSColor::whiteColor().setFill();
+        arrow.fill();
+    }
     let dark = color(0.13, 0.15, 0.19, 1.);
     let muted = ink(5, 1.);
     let blue = blue();
@@ -422,7 +478,7 @@ pub(super) fn dimensions(s: &Selection, r: NSRect) -> NSRect {
         } else if top >= 38. {
             y = top - 34.;
         } else {
-            y = tray.origin.y + 86.;
+            y = (tray.max().y + 8.).min(screen.height - 32.);
         }
     }
     rect(x, y, 136., 26.)
@@ -445,14 +501,24 @@ fn plate(r: NSRect) {
 pub(super) fn draw(s: &Selection, r: NSRect) {
     let tray = bar(s, r);
     plate(tray);
-    for x in [12., 17.] {
-        for y in [17., 22., 27.] {
-            dot(tray.origin.x + x, tray.origin.y + y, 2.2, &ink(5, 1.));
+    let stacked = tray.size.height == DOUBLE;
+    if stacked {
+        color(0.88, 0.89, 0.91, 1.).setFill();
+        NSBezierPath::fillRect(rect(
+            tray.origin.x + GRIP,
+            tray.mid().y - 0.5,
+            tray.size.width - GRIP - PAD,
+            1.,
+        ));
+    }
+    for x in [11., 16.] {
+        for y in [-5., 0., 5.] {
+            dot(tray.origin.x + x, tray.mid().y + y, 2.2, &ink(5, 1.));
         }
     }
     let mut tip = None;
     for (tool, name, cell) in cells(tray) {
-        if separator(tool) {
+        if separator(tool, stacked) {
             color(0.79, 0.80, 0.83, 1.).setFill();
             NSBezierPath::fillRect(rect(cell.origin.x - 5., cell.origin.y + 6., 1., 20.));
         }
@@ -496,18 +562,22 @@ pub(super) fn draw(s: &Selection, r: NSRect) {
         draw_options(m, s)
     }
     if let Some((name, cell)) = tip {
-        let y = if menu.as_ref().is_some_and(|m| !m.below) {
-            if tray.origin.y > 40. {
-                tray.origin.y - 35.
-            } else {
-                tray.max().y + 60.
-            }
-        } else if tray.max().y + 36. < s.screen.size.height {
-            tray.max().y + 7.
-        } else if menu.is_some() {
-            tray.origin.y - 89.
+        let top = menu
+            .as_ref()
+            .filter(|m| !m.below)
+            .map_or(tray.max().y, |m| m.frame.max().y);
+        let bottom = menu
+            .as_ref()
+            .filter(|m| m.below)
+            .map_or(tray.origin.y, |m| m.frame.origin.y);
+        let y = if top + 36. < s.screen.size.height
+            && (menu.as_ref().is_none_or(|m| m.below) || bottom < 36.)
+        {
+            top + 7.
+        } else if bottom >= 36. {
+            bottom - 35.
         } else {
-            tray.origin.y - 35.
+            return;
         };
         let bx = rect(
             (cell.mid().x - 58.).clamp(4., s.screen.size.width - 120.),
@@ -630,6 +700,19 @@ pub(super) fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
             stroke(&path);
             line(&[(x(6.5), 2.), (x(2.), 6.5), (x(6.5), 11.)])
         }
+        Ocr => {
+            for (x, y, dx, dy) in [
+                (2., 2., 1., 1.),
+                (18., 2., -1., 1.),
+                (2., 18., 1., -1.),
+                (18., 18., -1., -1.),
+            ] {
+                line(&[(x + 3.5 * dx, y), (x, y), (x, y + 3.5 * dy)]);
+            }
+            for (y, end) in [(6., 14.5), (10., 14.5), (14., 11.)] {
+                line(&[(5.5, y), (end, y)]);
+            }
+        }
         Qr => {
             for (x, y) in [(2., 2.), (12., 2.), (2., 12.)] {
                 outline(x, y, 6., 6.);
@@ -686,5 +769,25 @@ pub(super) fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
         }
         Copy => line(&[(2., 10.), (8., 16.), (18., 4.)]),
         Select => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_buttons_stay_in_the_same_place_from_the_bottom_right() {
+        for (w, h) in [(NARROW, DOUBLE), (WIDE, SINGLE)] {
+            let tray = rect(16., 80., w, h);
+            let buttons = cells(tray).collect::<Vec<_>>();
+            for (i, tool) in [Copy, Cancel, Save, Pin].into_iter().enumerate() {
+                let (actual, _, cell) = buttons[buttons.len() - i - 1];
+                assert_eq!(actual, tool);
+                assert_eq!(tray.max().x - cell.max().x, PAD + STEP * i as f64);
+                assert_eq!(cell.origin.y - tray.origin.y, 6.);
+                assert_eq!(cell.size.width, STEP);
+            }
+        }
     }
 }

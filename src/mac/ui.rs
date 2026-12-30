@@ -2,6 +2,7 @@ mod annotation;
 mod live;
 mod qr;
 pub(super) mod receipt;
+mod recognize;
 pub(super) use live::LiveUI;
 mod toolbar;
 use super::{Region, STATE, main_thread};
@@ -71,7 +72,9 @@ fn text(s: &str, r: NSRect, c: &NSColor) {
 
 // The frozen canvas and its Core Graphics representation share the same
 // immutable RGB allocation. Providers can outlive the window or the worker.
-pub fn bitmap(image: impl Into<Arc<Image>>) -> Result<Retained<NSImage>> {
+fn cg_image(
+    img: Arc<Image>,
+) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>> {
     use objc2_core_graphics::{
         CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
         kCGColorSpaceSRGB,
@@ -81,7 +84,6 @@ pub fn bitmap(image: impl Into<Arc<Image>>) -> Result<Retained<NSImage>> {
         // SAFETY: one strong reference was transferred to this provider.
         unsafe { drop(Arc::from_raw(info.cast::<Image>())) };
     }
-    let img = image.into();
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(img.rgb.len()) {
         return Err("截图像素无效".into());
@@ -98,7 +100,7 @@ pub fn bitmap(image: impl Into<Arc<Image>>) -> Result<Retained<NSImage>> {
         unsafe { drop(Arc::from_raw(owner)) };
         return Err("无法创建截图缓冲区".into());
     };
-    let cg = unsafe {
+    unsafe {
         CGImage::new(
             w,
             h,
@@ -113,7 +115,13 @@ pub fn bitmap(image: impl Into<Arc<Image>>) -> Result<Retained<NSImage>> {
             CGColorRenderingIntent::RenderingIntentDefault,
         )
     }
-    .ok_or("无法创建截图预览")?;
+    .ok_or_else(|| "无法创建截图预览".into())
+}
+
+pub fn bitmap(image: impl Into<Arc<Image>>) -> Result<Retained<NSImage>> {
+    let image = image.into();
+    let (w, h) = (image.width, image.height);
+    let cg = cg_image(image)?;
     Ok(NSImage::initWithCGImage_size(
         NSImage::alloc(),
         &cg,
@@ -194,7 +202,7 @@ struct Selection {
     moving: Option<(NSPoint, NSRect)>,
     resizing: Option<(i8, i8, NSRect)>,
     erasing: bool,
-    scanning: Option<u64>,
+    scanning: Option<Arc<recognize::Input>>,
     notice: Option<&'static str>,
     marks: History<Mark>,
     hover: Option<Tool>,
@@ -554,7 +562,7 @@ impl Selection {
                 }
                 super::record(area, frame, tool == Tool::Gif)
             }
-            Tool::Copy | Tool::Pin | Tool::Save | Tool::Qr => {
+            Tool::Copy | Tool::Pin | Tool::Save | Tool::Ocr | Tool::Qr => {
                 let px = |v: f64| (v * area.scale).round() as usize;
                 let region = [
                     px(area.rect.origin.x),
@@ -562,16 +570,17 @@ impl Selection {
                     px(r.size.width),
                     px(r.size.height),
                 ];
-                if tool == Tool::Qr && self.marks.items().is_empty() {
+                let scanning = matches!(tool, Tool::Ocr | Tool::Qr);
+                if scanning && self.marks.items().is_empty() {
                     let source = self.source.clone();
-                    return qr::start(self, source, region);
+                    return recognize::start(self, tool, source, region);
                 }
                 let [x, y, w, h] = region;
                 let image = self.source.crop(x, y, w, h);
                 match annotation::flatten(self, r, image) {
-                    Ok(image) if tool == Tool::Qr => {
+                    Ok(image) if scanning => {
                         let region = [0, 0, image.width, image.height];
-                        qr::start(self, Arc::new(image), region)
+                        recognize::start(self, tool, Arc::new(image), region)
                     }
                     Ok(image) => super::export(image, frame, tool),
                     Err(_) => self.notice = Some("标注渲染失败，未导出截图"),

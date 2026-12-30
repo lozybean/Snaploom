@@ -1,43 +1,5 @@
 use super::*;
-use crate::mac::{dismiss, done};
-use dispatch2::DispatchQueue;
 use snaploom::qr;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-pub(super) fn start(selection: &mut Selection, image: Arc<Image>, region: [usize; 4]) {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    selection.scanning = Some(id);
-    selection.notice = Some("正在识别二维码…");
-    std::thread::spawn(move || {
-        let results = qr::scan_region(&image, region);
-        drop(image);
-        DispatchQueue::main().exec_async(move || {
-            let panel = STATE.with_borrow(|s| s.overlay.clone());
-            let Some(view) = panel.and_then(|p| p.contentView()) else {
-                return;
-            };
-            let Some(canvas) = view.downcast_ref::<Canvas>() else {
-                return;
-            };
-            {
-                let mut selection = canvas.ivars().borrow_mut();
-                if selection.scanning != Some(id) {
-                    return;
-                }
-                selection.scanning = None;
-                if results.is_empty() {
-                    selection.notice = Some("未识别到二维码，请框选完整二维码后重试");
-                    canvas.setNeedsDisplay(true);
-                    return;
-                }
-            }
-            drop(view);
-            dismiss();
-            done(present(&results));
-        });
-    });
-}
 
 fn webpage(text: &str) -> Option<(Retained<NSURL>, String)> {
     let address = qr::web_address(text)?;
@@ -53,7 +15,7 @@ fn webpage(text: &str) -> Option<(Retained<NSURL>, String)> {
     Some((url, host))
 }
 
-fn present(results: &[String]) -> Result<String> {
+pub(super) fn present(results: &[String]) -> Result<String> {
     let mtm = main_thread();
     NSApplication::sharedApplication(mtm).activate();
     let mut index = 0;
@@ -100,13 +62,7 @@ fn present(results: &[String]) -> Result<String> {
             .setKeyEquivalent(ns_string!("\u{1b}"));
         let answer = alert.runModal() - NSAlertFirstButtonReturn;
         if answer == 0 {
-            let board = NSPasteboard::generalPasteboard();
-            board.clearContents();
-            return if board.setString_forType(&text, unsafe { NSPasteboardTypeString }) {
-                Ok("已复制".into())
-            } else {
-                Err("未能复制识别结果".into())
-            };
+            return crate::mac::clipboard::copy_text(raw);
         }
         if answer == 1
             && let Some((url, _)) = &webpage

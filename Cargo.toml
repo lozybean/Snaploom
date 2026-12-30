@@ -1,6 +1,6 @@
 [package]
 name = "snaploom"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -14,13 +14,21 @@ quircs = "0.10.3"
 objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"
-objc2-foundation = "0.3"
+objc2-foundation = { version = "0.3", features = ["objc2-core-services"] }
+objc2-core-services = {version = "0.3", default-features = false, features = ["AE", "AEDataModel", "AERegistry"] }
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-uniform-type-identifiers = "0.3"
+objc2-service-management = { version = "0.3", default-features = false, features = [
+ "std", "objc2", "objc2-foundation", "SMAppService"
+]}
+objc2-vision = { version = "0.3", default-features = false, features = [
+ "std", "objc2-core-foundation", "objc2-core-graphics", "VNObservation", "VNRequest",
+ "VNRequestHandler", "VNRecognizeTextRequest", "VNTypes"
+]}
 objc2-app-kit = {version = "0.3", default-features=false, features = [
  "std", "libc", "block2", "objc2-core-foundation", "objc2-core-graphics",
  "NSScrollView", "NSSavePanel", "objc2-uniform-type-identifiers", "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSView", "NSTrackingArea", "NSShadow", "NSTextField", "NSText", "NSTextView", "NSTextFieldCell",

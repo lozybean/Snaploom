@@ -3,6 +3,7 @@ pub mod animation;
 pub mod auto_scroll;
 pub mod history;
 pub mod mosaic;
+pub mod ocr;
 pub mod qr;
 pub mod scroll;
 pub mod shortcut;

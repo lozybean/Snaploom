@@ -106,7 +106,7 @@ DEALINGS IN THE SOFTWARE.
 
 --------------------------
 
-block2-0.6.2, dispatch2-0.3.1, objc2-0.6.5, objc2-app-kit-0.3.2, objc2-av-foundation-0.3.2, objc2-core-audio-0.3.2, objc2-core-audio-types-0.3.2, objc2-core-foundation-0.3.2, objc2-core-graphics-0.3.2, objc2-core-media-0.3.2, objc2-core-video-0.3.2, objc2-encode-4.1.0, objc2-foundation-0.3.2, objc2-io-surface-0.3.2, objc2-metal-0.3.2, objc2-screen-capture-kit-0.3.2, objc2-uniform-type-identifiers-0.3.2
+block2-0.6.2, dispatch2-0.3.1, objc2-0.6.5, objc2-app-kit-0.3.2, objc2-av-foundation-0.3.2, objc2-core-audio-0.3.2, objc2-core-audio-types-0.3.2, objc2-core-foundation-0.3.2, objc2-core-graphics-0.3.2, objc2-core-media-0.3.2, objc2-core-services-0.3.2, objc2-core-video-0.3.2, objc2-encode-4.1.0, objc2-foundation-0.3.2, objc2-io-surface-0.3.2, objc2-metal-0.3.2, objc2-screen-capture-kit-0.3.2, objc2-security-0.3.2, objc2-service-management-0.3.2, objc2-uniform-type-identifiers-0.3.2, objc2-vision-0.3.2
 
 objc2 contributors, including Mads Marquart
 https://github.com/madsmtm/objc2/blob/master/LICENSE.md

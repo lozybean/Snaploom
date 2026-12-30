@@ -39,11 +39,47 @@ pub(in crate::mac) fn hide() {
     }
 }
 
+fn show_for(panel: Retained<Panel>, duration: Duration) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    hide();
+    panel.orderFrontRegardless();
+    STATE.with_borrow_mut(|s| s.receipt = Some((id, panel)));
+    let _ = DispatchQueue::main().after(DispatchTime::try_from(duration).unwrap(), move || {
+        if STATE.with_borrow(|s| s.receipt.as_ref().is_some_and(|r| r.0 == id)) {
+            hide();
+        }
+    });
+}
+
+pub(super) fn copied_text(screen: NSRect) {
+    let frame = rect(screen.mid().x - 88., screen.origin.y + 96., 176., 38.);
+    let panel = Panel::make(frame, NSPopUpMenuWindowLevel);
+    panel.setIgnoresMouseEvents(true);
+    panel.setHasShadow(true);
+    let view: Retained<TextNotice> =
+        unsafe { msg_send![TextNotice::alloc(main_thread()),initWithFrame:rect(0.,0.,176.,38.)] };
+    panel.setContentView(Some(&view));
+    show_for(panel, Duration::from_millis(1300));
+}
+
+define_class!(
+    #[unsafe(super=NSView)]
+    #[thread_kind=MainThreadOnly]
+    #[name="SnaploomTextNotice"]
+    struct TextNotice;
+    impl TextNotice {
+        #[unsafe(method(drawRect:))]
+        fn draw(&self,_:NSRect){
+            pill(self.bounds(),9., &color(0.1,0.12,0.17,0.95));
+            toolbar::icon(Tool::Copy,rect(6.,3.,30.,32.),&color(0.31,0.90,0.57,1.));
+            text("文字已复制到剪贴板",rect(33.,0.,134.,38.),&NSColor::whiteColor());
+        }
+    }
+);
+
 impl Receipt {
     fn show(self) {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        hide();
         let a = self.anchor;
         let left = NSScreen::screens(main_thread())
             .iter()
@@ -56,16 +92,7 @@ impl Receipt {
         let view: Retained<Actions> =
             unsafe { msg_send![super(v),initWithFrame:rect(0.,0.,WIDTH,40.)] };
         panel.setContentView(Some(&view));
-        panel.orderFrontRegardless();
-        STATE.with_borrow_mut(|s| s.receipt = Some((id, panel)));
-        let _ = DispatchQueue::main().after(
-            DispatchTime::try_from(Duration::from_secs(12)).unwrap(),
-            move || {
-                if STATE.with_borrow(|s| s.receipt.as_ref().is_some_and(|r| r.0 == id)) {
-                    hide();
-                }
-            },
-        );
+        show_for(panel, Duration::from_secs(12));
     }
 
     fn save_as(self) {

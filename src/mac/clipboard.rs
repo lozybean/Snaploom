@@ -35,6 +35,22 @@ fn write(board: &NSPasteboard, item: &NSPasteboardItem) -> Result<()> {
     }
 }
 
+fn write_text(board: &NSPasteboard, text: &str) -> Result<String> {
+    if text.trim().is_empty() {
+        return Err("未识别到文字".into());
+    }
+    let data = NSPasteboardItem::new();
+    if !data.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
+        return Err("无法准备文字剪贴板".into());
+    }
+    write(board, &data)?;
+    Ok("已复制文字".into())
+}
+
+pub fn copy_text(text: &str) -> Result<String> {
+    write_text(&NSPasteboard::generalPasteboard(), text)
+}
+
 pub fn copy_png(bytes: &[u8]) -> Result<String> {
     let image = item(&NSData::with_bytes(bytes), None)?;
     write(&NSPasteboard::generalPasteboard(), &image)?;
@@ -63,6 +79,24 @@ pub fn after_save(saved: Saved) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_roundtrip_and_empty_scan_preserves_clipboard() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let text = "测试文字\nSnaploom 123";
+            write_text(&board, text).unwrap();
+            let change = board.changeCount();
+            assert!(write_text(&board, "  \n ").is_err());
+            assert_eq!(board.changeCount(), change);
+            assert_eq!(
+                board
+                    .stringForType(unsafe { NSPasteboardTypeString })
+                    .unwrap()
+                    .to_string(),
+                text
+            );
+        })
+    }
     #[test]
     fn pasteboard_offers_gif_file_and_png_as_one_item() {
         objc2::rc::autoreleasepool(|_| {
