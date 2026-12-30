@@ -1,5 +1,6 @@
 //! ScreenCaptureKit stays off the UI thread. Screen frames cross the boundary
 //! as owned RGB buffers. Slow consumers cannot build up an unbounded queue.
+use super::frame_queue;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::{
@@ -14,11 +15,8 @@ use objc2_foundation::{
 use objc2_screen_capture_kit::*;
 use snaploom::{Image, Result};
 use std::{
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, Receiver, SyncSender},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
 };
 
 #[derive(Clone, Copy)]
@@ -192,7 +190,7 @@ pub fn still(area: Region) -> Result<Image> {
 }
 
 struct OutputState {
-    tx: SyncSender<(Image, Instant)>,
+    tx: frame_queue::Producer,
     error: Arc<Mutex<Option<String>>>,
 }
 
@@ -213,13 +211,8 @@ define_class!(
             if !usable(sample) {
                 return;
             }
-            let at = Instant::now();
-            match pixels(sample) {
-                Ok(Some(image)) => {
-                    let _ = self.ivars().tx.try_send((image, at));
-                }
-                Ok(None) => {}
-                Err(e) => *self.ivars().error.lock().unwrap() = Some(e),
+            if let Err(e) = self.ivars().tx.offer(|| pixels(sample)) {
+                *self.ivars().error.lock().unwrap() = Some(e);
             }
         }
     }
@@ -235,14 +228,14 @@ pub struct Live {
     stream: Retained<SCStream>,
     _output: Retained<Output>,
     error: Arc<Mutex<Option<String>>>,
-    pub frames: Receiver<(Image, Instant)>,
+    pub frames: frame_queue::Frames,
 }
 
 impl Live {
     pub fn start(area: Region, gif: bool) -> Result<Self> {
         let filter = filter(area.display, true)?;
         let config = configuration(area, gif);
-        let (tx, frames) = mpsc::sync_channel(1);
+        let (tx, frames) = frame_queue::channel();
         let error = Arc::new(Mutex::new(None));
         let output = Output::alloc().set_ivars(OutputState {
             tx,

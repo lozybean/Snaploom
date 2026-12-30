@@ -15,6 +15,7 @@ pub enum Tool {
     Spotlight,
     Watermark,
     Pin,
+    Qr,
     Scroll,
     Gif,
     Undo,
@@ -24,7 +25,7 @@ pub enum Tool {
     Copy,
 }
 use Tool::*;
-const BUTTONS: [(Tool, &str); 19] = [
+const BUTTONS: [(Tool, &str); 20] = [
     (Box, "矩形"),
     (Oval, "椭圆"),
     (Line, "直线"),
@@ -37,6 +38,7 @@ const BUTTONS: [(Tool, &str); 19] = [
     (Spotlight, "高亮"),
     (Watermark, "水印"),
     (Pin, "固定到屏幕"),
+    (Qr, "识别二维码"),
     (Scroll, "滚动长截图"),
     (Gif, "录制 GIF"),
     (Undo, "撤销  ⌘Z"),
@@ -107,7 +109,7 @@ impl Style {
 }
 
 fn separator(t: Tool) -> bool {
-    matches!(t, Mosaic | Scroll | Undo)
+    matches!(t, Mosaic | Qr | Undo)
 }
 fn bar(s: &Selection, r: NSRect) -> NSRect {
     let screen = s.screen.size;
@@ -518,7 +520,7 @@ pub(super) fn draw(s: &Selection, r: NSRect) {
     }
 }
 // Original 20 pt line icons. Local icon coordinates run from top to bottom.
-fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
+pub(super) fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
     let (cx, cy) = (cell.origin.x + cell.size.width / 2., cell.origin.y + 16.);
     let point = |x: f64, y: f64| NSPoint::new(cx + x - 10., cy + 10. - y);
     let box_at = |x: f64, y: f64, w: f64, h: f64| NSRect::new(point(x, y + h), NSSize::new(w, h));
@@ -627,6 +629,15 @@ fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
             path.lineToPoint(point(x(2.), 6.5));
             stroke(&path);
             line(&[(x(6.5), 2.), (x(2.), 6.5), (x(6.5), 11.)])
+        }
+        Qr => {
+            for (x, y) in [(2., 2.), (12., 2.), (2., 12.)] {
+                outline(x, y, 6., 6.);
+                NSBezierPath::fillRect(box_at(x + 2., y + 2., 2., 2.));
+            }
+            line(&[(12., 12.), (15., 12.), (15., 15.), (18., 15.), (18., 18.)]);
+            line(&[(12., 15.), (12., 18.), (15., 18.)]);
+            NSBezierPath::fillRect(box_at(17., 11., 2., 2.));
         }
         Scroll => {
             outline(3., 1., 14., 18.);

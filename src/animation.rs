@@ -81,8 +81,17 @@ impl<W: Write> Animation<W> {
         if bottom == 0 {
             return Ok(());
         }
-        self.flush(elapsed)?;
-        let mut data = Vec::with_capacity((right - left) * (bottom - top));
+        // The encoder consumes each delta synchronously. Reuse its storage
+        // for the next delta, but release a full-frame buffer after a switch
+        // to small changes such as a blinking caret.
+        let mut data = self.flush(elapsed)?;
+        let size = (right - left) * (bottom - top);
+        if data.capacity() > size.saturating_mul(4).max(65536) {
+            data = Vec::with_capacity(size);
+        } else {
+            data.clear();
+            data.reserve_exact(size);
+        }
         for y in top..bottom {
             data.extend_from_slice(&self.previous[y * w + left..y * w + right]);
         }
@@ -98,14 +107,17 @@ impl<W: Write> Animation<W> {
         Ok(())
     }
 
-    fn flush(&mut self, elapsed: Duration) -> Result<()> {
+    fn flush(&mut self, elapsed: Duration) -> Result<Vec<u8>> {
         let now = ((elapsed.as_millis() + 5) / 10) as u64;
-        if let Some(mut frame) = self.pending.take() {
+        let buffer = if let Some(mut frame) = self.pending.take() {
             frame.delay = now.saturating_sub(self.since).clamp(2, 65535) as u16;
             self.writer.write_frame(&frame).map_err(|e| e.to_string())?;
-        }
+            frame.buffer.into_owned()
+        } else {
+            Vec::new()
+        };
         self.since = now;
-        Ok(())
+        Ok(buffer)
     }
 
     pub fn finish(mut self, elapsed: Duration) -> Result<W> {
@@ -120,6 +132,29 @@ impl<W: Write> Animation<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_delta_buffer_but_release_oversized_storage() {
+        let mut gif = Animation::new(512, 256, Vec::new()).unwrap();
+        let mut img = Image {
+            width: 512,
+            height: 256,
+            rgb: vec![0; 512 * 256 * 3],
+        };
+        gif.push(&img, Duration::ZERO).unwrap();
+        let first = gif.pending.as_ref().unwrap().buffer.as_ptr();
+        img.rgb.fill(255);
+        gif.push(&img, Duration::from_millis(100)).unwrap();
+        assert_eq!(first, gif.pending.as_ref().unwrap().buffer.as_ptr());
+        img.rgb[0] = 0;
+        gif.push(&img, Duration::from_millis(200)).unwrap();
+        let Cow::Owned(delta) = &gif.pending.as_ref().unwrap().buffer else {
+            panic!()
+        };
+        assert_eq!(delta.len(), 1);
+        assert!(delta.capacity() < 1024);
+        gif.finish(Duration::from_millis(300)).unwrap();
+    }
+
     #[test]
     fn decode_deltas_and_timestamps() {
         let mut gif = Animation::new(80, 36, Vec::new()).unwrap();

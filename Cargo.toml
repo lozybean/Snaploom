@@ -1,6 +1,6 @@
 [package]
 name = "snaploom"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 gif = "0.13"
 png = "0.18"
+quircs = "0.10.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -19,9 +20,10 @@ objc2-core-graphics = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-screen-capture-kit = "0.3"
+objc2-uniform-type-identifiers = "0.3"
 objc2-app-kit = {version = "0.3", default-features=false, features = [
  "std", "libc", "block2", "objc2-core-foundation", "objc2-core-graphics",
- "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSView", "NSTrackingArea", "NSShadow", "NSTextField", "NSText", "NSTextView", "NSTextFieldCell",
+ "NSScrollView", "NSSavePanel", "objc2-uniform-type-identifiers", "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSView", "NSTrackingArea", "NSShadow", "NSTextField", "NSText", "NSTextView", "NSTextFieldCell",
  "NSScreen", "NSRunningApplication", "NSEvent", "NSGraphics", "NSGraphicsContext",
  "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
  "NSImage", "NSButton", "NSControl", "NSCell", "NSButtonCell", "NSAlert",
@@ -30,6 +32,7 @@ objc2-app-kit = {version = "0.3", default-features=false, features = [
 ]}
 
 [profile.release]
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

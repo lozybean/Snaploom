@@ -1,5 +1,7 @@
 mod annotation;
 mod live;
+mod qr;
+pub(super) mod receipt;
 pub(super) use live::LiveUI;
 mod toolbar;
 use super::{Region, STATE, main_thread};
@@ -13,6 +15,7 @@ use objc2_foundation::*;
 use snaploom::history::History;
 use snaploom::{Image, Result, mosaic::Mosaic};
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 pub use toolbar::Tool;
 use toolbar::{OptionItem, Style};
 
@@ -66,21 +69,56 @@ fn text(s: &str, r: NSRect, c: &NSColor) {
     }
 }
 
-pub fn bitmap(img: &Image) -> Result<Retained<NSImage>> {
-    let (w, h) = (img.width as isize, img.height as isize);
-    // Ask AppKit to allocate the bitmap so pins don't borrow the source.
-    let rep=unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),std::ptr::null_mut(),w,h,8,3,false,false,
-            NSDeviceRGBColorSpace,w*3,24)
-    }.ok_or("无法创建截图预览")?;
-    if rep.bitmapData().is_null() {
-        return Err("无法分配预览内存".into());
+// The frozen canvas and its Core Graphics representation share the same
+// immutable RGB allocation. Providers can outlive the window or the worker.
+pub fn bitmap(image: impl Into<Arc<Image>>) -> Result<Retained<NSImage>> {
+    use objc2_core_graphics::{
+        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
+        kCGColorSpaceSRGB,
+    };
+    use std::{ffi::c_void, ptr::NonNull};
+    unsafe extern "C-unwind" fn release(info: *mut c_void, _: NonNull<c_void>, _: usize) {
+        // SAFETY: one strong reference was transferred to this provider.
+        unsafe { drop(Arc::from_raw(info.cast::<Image>())) };
     }
-    unsafe { std::ptr::copy_nonoverlapping(img.rgb.as_ptr(), rep.bitmapData(), img.rgb.len()) }
-    let result = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w as f64, h as f64));
-    result.addRepresentation(&rep);
-    Ok(result)
+    let img = image.into();
+    let (w, h) = (img.width, img.height);
+    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(img.rgb.len()) {
+        return Err("截图像素无效".into());
+    }
+    let space =
+        CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).ok_or("无法创建色彩空间")?;
+    let data = img.rgb.as_ptr().cast();
+    let len = img.rgb.len();
+    let owner = Arc::into_raw(img);
+    // SAFETY: owner keeps the exact RGB allocation alive until release().
+    let Some(provider) =
+        (unsafe { CGDataProvider::with_data(owner.cast_mut().cast(), data, len, Some(release)) })
+    else {
+        unsafe { drop(Arc::from_raw(owner)) };
+        return Err("无法创建截图缓冲区".into());
+    };
+    let cg = unsafe {
+        CGImage::new(
+            w,
+            h,
+            8,
+            24,
+            w * 3,
+            Some(&space),
+            CGBitmapInfo::empty(),
+            Some(&provider),
+            std::ptr::null(),
+            true,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+    .ok_or("无法创建截图预览")?;
+    Ok(NSImage::initWithCGImage_size(
+        NSImage::alloc(),
+        &cg,
+        NSSize::new(w as f64, h as f64),
+    ))
 }
 
 define_class!(
@@ -146,7 +184,7 @@ fn pushpin(x: f64, y: f64, ink: &NSColor) {
 }
 
 struct Selection {
-    source: Image,
+    source: Arc<Image>,
     preview: Retained<NSImage>,
     screen: NSRect,
     area: Region,
@@ -156,6 +194,7 @@ struct Selection {
     moving: Option<(NSPoint, NSRect)>,
     resizing: Option<(i8, i8, NSRect)>,
     erasing: bool,
+    scanning: Option<u64>,
     notice: Option<&'static str>,
     marks: History<Mark>,
     hover: Option<Tool>,
@@ -286,6 +325,12 @@ impl Selection {
         }
     }
     fn down(&mut self, p: NSPoint, count: isize, canvas: &Canvas) -> Option<Tool> {
+        if self.scanning.is_some() {
+            return self.selected.and_then(|r| match toolbar::hit(self, r, p) {
+                Some(toolbar::Hit::Button(Tool::Cancel)) => Some(Tool::Cancel),
+                _ => None,
+            });
+        }
         self.notice = None;
         self.hover = None;
         if let Some(r) = self.selected {
@@ -453,6 +498,9 @@ impl Selection {
         None
     }
     fn apply(&mut self, tool: Tool) {
+        if self.scanning.is_some() && tool != Tool::Cancel {
+            return;
+        }
         self.notice = None;
         if tool == Tool::Cancel {
             return super::cancel();
@@ -506,15 +554,25 @@ impl Selection {
                 }
                 super::record(area, frame, tool == Tool::Gif)
             }
-            Tool::Copy | Tool::Pin | Tool::Save => {
+            Tool::Copy | Tool::Pin | Tool::Save | Tool::Qr => {
                 let px = |v: f64| (v * area.scale).round() as usize;
-                let image = self.source.crop(
+                let region = [
                     px(area.rect.origin.x),
                     px(area.rect.origin.y),
                     px(r.size.width),
                     px(r.size.height),
-                );
+                ];
+                if tool == Tool::Qr && self.marks.items().is_empty() {
+                    let source = self.source.clone();
+                    return qr::start(self, source, region);
+                }
+                let [x, y, w, h] = region;
+                let image = self.source.crop(x, y, w, h);
                 match annotation::flatten(self, r, image) {
+                    Ok(image) if tool == Tool::Qr => {
+                        let region = [0, 0, image.width, image.height];
+                        qr::start(self, Arc::new(image), region)
+                    }
                     Ok(image) => super::export(image, frame, tool),
                     Err(_) => self.notice = Some("标注渲染失败，未导出截图"),
                 }
@@ -602,6 +660,7 @@ define_class!(
         fn right(&self,_:&NSEvent){self.respond(Some(Tool::Cancel))}
         #[unsafe(method(keyDown:))]
         fn key(&self,e:&NSEvent){
+            if self.ivars().borrow().scanning.is_some() && e.keyCode()!=53 {return}
             let cmd=e.modifierFlags().contains(NSEventModifierFlags::Command);
             let action=match e.keyCode(){
                 53=>Tool::Cancel,36|76=>Tool::Copy,
@@ -698,7 +757,8 @@ impl Canvas {
     }
 }
 pub fn select(source: Image, area: Region, frame: NSRect) -> Result<Retained<Panel>> {
-    let preview = bitmap(&source)?;
+    let source = Arc::new(source);
+    let preview = bitmap(source.clone())?;
     let panel = Panel::make(frame, NSPopUpMenuWindowLevel);
     let state = Selection {
         source,
@@ -711,6 +771,7 @@ pub fn select(source: Image, area: Region, frame: NSRect) -> Result<Retained<Pan
         moving: None,
         resizing: None,
         erasing: false,
+        scanning: None,
         notice: None,
         marks: History::default(),
         hover: None,

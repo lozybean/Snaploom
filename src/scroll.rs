@@ -94,6 +94,10 @@ impl Scroll {
             .min(1.);
         let width = (w as f64 * factor).round().max(1.) as usize;
         let height = (self.height as f64 * factor).round().max(1.) as usize;
+        // Column positions are identical on every row of the preview.
+        let columns: Vec<_> = (0..width)
+            .map(|x| (2 * x + 1) * w / (2 * width) * 3)
+            .collect();
         let mut rgb = Vec::with_capacity(width * height * 3);
         let mut first = 0;
         let mut y = 0;
@@ -108,9 +112,9 @@ impl Scroll {
                 if row >= end {
                     break;
                 }
-                let start = (row - first) * w;
-                for x in 0..width {
-                    let index = (start + (2 * x + 1) * w / (2 * width)) * 3;
+                let start = (row - first) * w * 3;
+                for &x in &columns {
+                    let index = start + x;
                     rgb.extend_from_slice(&band[index..index + 3]);
                 }
                 y += 1;
@@ -120,8 +124,8 @@ impl Scroll {
         Image { width, height, rgb }
     }
 
-    pub fn png(&self, writer: impl Write) -> Result<()> {
-        write_png(writer, self.last.width, self.height, self.bands())
+    pub fn png(&self, mut writer: impl Write) -> Result<()> {
+        write_png(&mut writer, self.last.width, self.height, &mut self.bands())
     }
 }
 
@@ -176,18 +180,26 @@ fn offset(a: &[Row], b: &[Row]) -> Option<usize> {
     if h < min_overlap {
         return None;
     }
-    let score = |dy: usize, lines: usize| {
+    let score = |dy: usize, lines: usize, limit: f64| {
+        let scale = (lines * COLUMNS) as f64;
+        let budget = (limit * scale).ceil() as u32;
         let mut err = 0u32;
         for n in 0..lines {
             let y = (2 * n + 1) * (h - dy) / (2 * lines);
             err += error(&a[dy + y], &b[y]);
+            if err > budget {
+                return f64::INFINITY;
+            }
         }
-        err as f64 / (lines * COLUMNS) as f64
+        err as f64 / scale
     };
-    let mut best = (f64::MAX, 0);
+    let mut best = (f64::INFINITY, 0);
     let mut second = f64::MAX;
     for dy in 0..=h - min_overlap {
-        let value = score(dy, 40.min(h - dy));
+        // All terms are non-negative. Once even a tie is impossible, skip
+        // the remaining samples. The best score can only decrease.
+        let limit = best.0.min(2.4) * 1.25 + 0.08;
+        let value = score(dy, 40.min(h - dy), limit);
         if value < best.0 {
             second = best.0;
             best = (value, dy);
@@ -199,7 +211,7 @@ fn offset(a: &[Row], b: &[Row]) -> Option<usize> {
     if value > 2.4 || second < value * 1.25 + 0.08 {
         return None;
     }
-    let loss = score(dy, h - dy);
+    let loss = score(dy, h - dy, 2.5);
     if loss > 2.5 {
         return None;
     }

@@ -1,12 +1,10 @@
 //! Recording controls and click-through preview are separate from the screen
 //! stream. ScreenCaptureKit excludes our process, even for edge-to-edge crops.
 use super::*;
+use crate::mac::scroll_target;
 use crate::mac::{action, output::Report};
 use dispatch2::{DispatchQueue, DispatchTime};
-use objc2_core_graphics::{
-    CGDisplayBounds, CGEvent, CGEventTapLocation, CGPreflightPostEventAccess,
-    CGRequestPostEventAccess, CGScrollEventUnit,
-};
+use objc2_core_graphics::CGDisplayBounds;
 use snaploom::auto_scroll::{AutoScroll, Step};
 use std::{
     rc::Rc,
@@ -17,13 +15,8 @@ use std::{
 fn current() -> Option<Rc<LiveUI>> {
     STATE.with_borrow(|s| s.live.clone())
 }
-fn front() -> Option<i32> {
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|app| app.processIdentifier())
-}
 const BAR_H: f64 = 40.;
-const BAR_W: f64 = 332.;
+const BAR_W: f64 = 426.;
 pub(in crate::mac) struct LiveUI {
     bar: Retained<Panel>,
     buttons: Retained<Controls>,
@@ -35,9 +28,10 @@ pub(in crate::mac) struct LiveUI {
     title: RefCell<String>,
     automatic: RefCell<AutoScroll>,
     token: Cell<u64>,
-    owner: Cell<Option<i32>>,
+    target: RefCell<Option<scroll_target::Session>>,
     gap: Cell<bool>,
     saving: Cell<bool>,
+    pub(in crate::mac) save_as: Cell<bool>,
 }
 impl LiveUI {
     pub(in crate::mac) fn new(frame: NSRect, area: Region, gif: bool) -> Rc<Self> {
@@ -50,7 +44,7 @@ impl LiveUI {
         let right = screen.origin.x + screen.size.width - 8.;
         let bottom = screen.origin.y + 8.;
         let top = screen.origin.y + screen.size.height - 8.;
-        let w = if gif { 222. } else { BAR_W };
+        let w = if gif { 320. } else { BAR_W };
         let x = (frame.max().x - w).clamp(left, (right - w).max(left));
         let y = if frame.origin.y - bottom >= BAR_H + 10. {
             frame.origin.y - BAR_H - 10.
@@ -101,11 +95,15 @@ impl LiveUI {
             height: Cell::new(0),
             title: RefCell::new("准备中…".into()),
             token: Cell::new(0),
-            owner: Cell::new(None),
+            target: RefCell::default(),
             automatic: RefCell::default(),
             gap: Cell::new(false),
             saving: Cell::new(false),
+            save_as: Cell::new(false),
         })
+    }
+    pub(in crate::mac) fn bar_frame(&self) -> NSRect {
+        self.bar.frame()
     }
     pub(in crate::mac) fn show(&self) {
         self.bar.orderFrontRegardless();
@@ -123,10 +121,10 @@ impl LiveUI {
                 self.height.set(height);
                 self.gap.set(false);
                 self.title(format!("{height} px"));
+                let (w, h) = (img.width as f64, img.height as f64);
                 if let Some((window, view)) = &self.preview
-                    && let Ok(b) = bitmap(&img)
+                    && let Ok(b) = bitmap(img)
                 {
-                    let (w, h) = (img.width as f64, img.height as f64);
                     let factor = (self.side.size.width / w).min(self.side.size.height / h);
                     let (w, h) = ((w * factor).round().max(1.), (h * factor).round().max(1.));
                     let y = self
@@ -155,6 +153,7 @@ impl LiveUI {
     }
     pub(in crate::mac) fn close(&self) {
         self.token.set(0);
+        self.target.take();
         self.bar.orderOut(None);
         if let Some((w, _)) = &self.preview {
             w.orderOut(None)
@@ -166,7 +165,14 @@ impl LiveUI {
     }
     fn pause(&self, title: &str) {
         self.token.set(0);
+        self.target.take();
         self.title(title.into())
+    }
+    fn point(&self) -> Option<NSPoint> {
+        let r = self.area.rect;
+        let display = CGDisplayBounds(self.area.display);
+        let point = NSPoint::new(display.origin.x + r.mid().x, display.origin.y + r.mid().y);
+        inside(display, point).then_some(point)
     }
     fn toggle(&self) {
         if self.token.get() != 0 {
@@ -176,15 +182,18 @@ impl LiveUI {
         if self.gif || self.saving.get() || self.gap.get() {
             return;
         }
-        // This opt-in button is the only point that requests event access.
-        if !CGPreflightPostEventAccess() && !CGRequestPostEventAccess() {
+        if !scroll_target::request_access() {
             self.pause("需辅助功能权限");
             return;
         }
         static SERIAL: AtomicU64 = AtomicU64::new(1);
         let token = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.automatic.replace(AutoScroll::default());
-        self.owner.set(front());
+        let Some(target) = self.point().and_then(scroll_target::Session::start) else {
+            self.pause("请手动滚动");
+            return;
+        };
+        self.target.replace(Some(target));
         self.token.set(token);
         self.title("自动滚动中".into());
         schedule(token);
@@ -193,45 +202,33 @@ impl LiveUI {
         if self.token.get() != token || self.saving.get() {
             return;
         }
-        if self.owner.get().is_none()
-            || front() != self.owner.get()
-            || !CGPreflightPostEventAccess()
-        {
+        let valid = self
+            .point()
+            .is_some_and(|p| self.target.borrow().as_ref().is_some_and(|s| s.valid(p)));
+        if !valid {
             self.pause("已暂停");
             return;
         }
-        let r = self.area.rect;
-        let step = self
-            .automatic
-            .borrow_mut()
-            .next_step(self.height.get(), r.size.height);
+        let step = self.automatic.borrow_mut().next_step(
+            self.height.get(),
+            self.area.rect.size.height * self.area.scale,
+        );
         match step {
             Step::Wait => {}
             Step::Pause => {
                 self.pause("未再滚动 · 已停");
                 return;
             }
-            Step::Scroll(delta) => {
-                let display = CGDisplayBounds(self.area.display);
-                let point =
-                    NSPoint::new(display.origin.x + r.mid().x, display.origin.y + r.mid().y);
-                if !inside(display, point) {
-                    self.pause("屏幕已变更");
-                    return;
-                }
-                let Some(event) = CGEvent::new_scroll_wheel_event2(
-                    None,
-                    CGScrollEventUnit::Pixel,
-                    1,
-                    delta,
-                    0,
-                    0,
-                ) else {
+            Step::Scroll(fraction) => {
+                let sent = self
+                    .target
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.send(fraction));
+                if !sent {
                     self.pause("请手动滚动");
                     return;
-                };
-                CGEvent::set_location(Some(&event), point);
-                CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+                }
             }
         }
         schedule(token)
@@ -282,6 +279,7 @@ define_class!(
                 pill(rect(119.,5.,101.,30.),6.,&color(0.90,0.94,1.,1.));
                 text(if active {"Ⅱ  暂停"} else {"↓  自动滚动"},rect(119.,5.,101.,30.),&blue);
             }
+            receipt::save_button(width-201.);
             text("取消",rect(width-108.,0.,48.,40.),&ink);
             pill(rect(width-57.,5.,51.,30.),6.,&toolbar::blue());
             text("完成",rect(width-57.,5.,51.,30.),&NSColor::whiteColor());
@@ -294,7 +292,11 @@ define_class!(
             let width=self.bounds().size.width;
             if x>=width-59. {action(5)}
             else if x>=width-109.{action(6)}
-            else if !ui.gif && x>=119.{ui.toggle()}
+            else if x>=width-201.{
+                ui.save_as.set(true);
+                action(5)
+            }
+            else if !ui.gif && (119.0..=220.0).contains(&x){ui.toggle()}
         }
     }
 );

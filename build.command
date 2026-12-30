@@ -25,7 +25,7 @@ if ! security find-identity -p codesigning | grep -F "$identity" >/dev/null; the
 fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CARGO_TARGET_DIR="$PWD/target"
-cargo test --locked --lib --test recording
+cargo test --locked --lib --test recording --test qr
 cargo build --locked --release --bin snaploom
 mkdir -p dist
 stage="$(mktemp -d "$PWD/dist/.package.XXXXXX")"
@@ -52,7 +52,7 @@ ln -s /Applications "$stage/volume/Applications"
 install -m 644 resources/Install.txt "$stage/volume/安装说明.txt"
 install -m 644 THIRD-PARTY.txt "$stage/volume/THIRD-PARTY.txt"
 dmg="Snaploom-$version-macOS-$(uname -m).dmg"
-hdiutil create -quiet -fs HFS+ -volname Snaploom -srcfolder "$stage/volume" -format UDZO "$stage/$dmg"
+hdiutil create -quiet -fs HFS+ -volname Snaploom -srcfolder "$stage/volume" -format ULFO "$stage/$dmg"
 codesign --force --sign "$identity" --identifier "$bundle_id.dmg" --timestamp=none "$stage/$dmg"
 codesign --verify --verbose=2 -R="certificate leaf = H\"$identity\"" "$stage/$dmg"
 hdiutil verify "$stage/$dmg"

@@ -1,7 +1,9 @@
 mod capture;
 mod clipboard;
+mod frame_queue;
 mod hotkey;
 mod output;
+mod scroll_target;
 mod settings;
 mod ui;
 
@@ -25,6 +27,7 @@ struct State {
     status: Option<Retained<NSStatusItem>>,
     live: Option<std::rc::Rc<ui::LiveUI>>,
     overlay: Option<Retained<ui::Panel>>,
+    receipt: Option<(u64, Retained<ui::Panel>)>,
     pins: Vec<Retained<ui::Panel>>,
     recording: Option<mpsc::Sender<Command>>,
     busy: bool,
@@ -83,6 +86,7 @@ fn display() -> Result<(Region, NSRect)> {
 }
 
 fn begin() {
+    ui::receipt::hide();
     if !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
         message(
             "请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中允许 Snaploom 录屏，然后退出并重新打开应用。Snaploom 不采集音频。",
@@ -128,7 +132,7 @@ fn output_directory() -> Result<PathBuf> {
 fn export(image: Image, frame: NSRect, kind: ui::Tool) {
     dismiss();
     if kind == ui::Tool::Pin {
-        match ui::bitmap(&image) {
+        match ui::bitmap(image) {
             Ok(bitmap) => {
                 ui::pin(bitmap, frame);
                 done(Ok("已固定".into()))
@@ -188,10 +192,26 @@ fn record(area: Region, frame: NSRect, gif: bool) {
         });
         DispatchQueue::main().exec_async(move || {
             dismiss();
-            done(result.and_then(|saved| match saved {
-                Some(file) => clipboard::after_save(file),
-                None => Ok("已取消".into()),
-            }));
+            let live = STATE.with_borrow(|s| s.live.clone());
+            match (result, live) {
+                (Ok(Some(file)), Some(ui)) => {
+                    let path = file.path.clone();
+                    let message = file.message;
+                    let anchor = ui.bar_frame();
+                    let save_as = ui.save_as.get();
+                    drop(ui);
+                    let copied = clipboard::after_save(file);
+                    let status = copied
+                        .as_ref()
+                        .map(String::as_str)
+                        .unwrap_or(message)
+                        .to_owned();
+                    done(copied);
+                    ui::receipt::finished(path, status, anchor, save_as);
+                }
+                (Err(error), _) => done(Err(error)),
+                _ => done(Ok("已取消".into())),
+            }
         })
     });
 }
@@ -241,7 +261,7 @@ fn action(id: isize) {
         },
         11 => settings::show(),
         10 => message(
-            "框选后点图标展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制，下载按钮保存并复制。Esc 取消。\n\n高亮可突出多个区域。水印输入文字后回车确认。固定的图片可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n长图可以手动向下滚动，也可以点击自动滚动。首次自动滚动需允许辅助功能。长图和 GIF 在选区旁点击完成即可保存并复制。\n\n隐藏菜单栏图标后，重新打开应用即可进入设置。",
+            "框选后点图标展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制，下载按钮保存并复制。Esc 取消。\n\n高亮可突出多个区域。水印输入文字后回车确认。固定的图片可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n点二维码图标可识别选区，复制内容或用浏览器打开网页。\n\n长图支持手动滚动和自动滚动。首次自动滚动需允许辅助功能，仅部分应用提供可操作的滚动条。长图和 GIF 点击「完成」保存并复制，也可以点「另存为…」选择文件名和目录。\n\n隐藏菜单栏图标后，重新打开应用即可进入设置。",
         ),
         _ => {}
     }

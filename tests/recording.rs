@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "../src/mac/frame_queue.rs"]
+mod frame_queue;
 #[path = "../src/mac/output.rs"]
 mod output;
 use output::{Command, Saved};
@@ -122,12 +124,28 @@ fn recording_and_clipboard_payloads() {
     let mut rgb = vec![0; page.rgb.len()];
     reader.next_frame(&mut rgb).unwrap();
     assert_eq!(rgb, page.rgb);
+    let target = dir.join("网页 长图.png");
+    fs::write(&target, b"old data").unwrap();
+    output::save_copy(&scroll.path, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    output::save_copy(&scroll.path, &scroll.path).unwrap();
+    assert_eq!(fs::read(&scroll.path).unwrap(), bytes);
+    assert!(output::save_copy(&dir, &target).is_err());
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    fs::remove_file(target).unwrap();
     fs::remove_file(scroll.path).unwrap();
 
     let gif = record(frames(), true, false).unwrap();
     assert_eq!(gif.poster.as_deref(), Some(first.as_slice()));
     let bytes = fs::read(&gif.path).unwrap();
-    let mut decoder = gif::DecodeOptions::new().read_info(&bytes[..]).unwrap();
+    let target = dir.join("演示 动图.gif");
+    output::save_copy(&gif.path, &target).unwrap();
+    let exported = fs::read(&target).unwrap();
+    assert_eq!(exported, bytes);
+    assert!(output::save_copy(&gif.path, &dir.join("missing").join("fail.gif")).is_err());
+    assert_eq!(fs::read(&gif.path).unwrap(), bytes);
+    fs::remove_file(target).unwrap();
+    let mut decoder = gif::DecodeOptions::new().read_info(&exported[..]).unwrap();
     assert!(decoder.read_next_frame().unwrap().is_some());
     assert!(decoder.read_next_frame().unwrap().is_some());
     assert!(decoder.read_next_frame().unwrap().is_none());

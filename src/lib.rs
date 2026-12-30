@@ -3,6 +3,7 @@ pub mod animation;
 pub mod auto_scroll;
 pub mod history;
 pub mod mosaic;
+pub mod qr;
 pub mod scroll;
 pub mod shortcut;
 
@@ -31,8 +32,10 @@ impl Image {
         }
         let mut rgb = vec![0; w * h * 3];
         for (src, dst) in bytes.chunks_exact(stride).zip(rgb.chunks_exact_mut(w * 3)) {
-            for (b, r) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                r.copy_from_slice(&[b[2], b[1], b[0]]);
+            let (pixels, _) = src[..4 * w].as_chunks::<4>();
+            let (out, _) = dst.as_chunks_mut::<3>();
+            for (&[b, g, r, _], rgb) in pixels.iter().zip(out) {
+                *rgb = [r, g, b];
             }
         }
         Ok(Self {
@@ -63,21 +66,23 @@ impl Image {
         }
     }
 
-    pub fn png(&self, writer: impl Write) -> Result<()> {
+    pub fn png(&self, mut writer: impl Write) -> Result<()> {
         write_png(
-            writer,
+            &mut writer,
             self.width,
             self.height,
-            std::iter::once(self.rgb.as_slice()),
+            &mut std::iter::once(self.rgb.as_slice()),
         )
     }
 }
 
-fn write_png<'a>(
-    writer: impl Write,
+// Still images, GIF posters and scroll bands share a single encoder.
+#[inline(never)]
+fn write_png(
+    writer: &mut dyn Write,
     width: usize,
     height: usize,
-    slices: impl Iterator<Item = &'a [u8]>,
+    slices: &mut dyn Iterator<Item = &[u8]>,
 ) -> Result<()> {
     let mut enc = png::Encoder::new(writer, width as u32, height as u32);
     enc.set_color(png::ColorType::Rgb);

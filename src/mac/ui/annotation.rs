@@ -202,7 +202,7 @@ impl Mark {
                         self.style.variant == 1,
                     )
                     .ok_or("无法生成马赛克")?;
-                    let preview = bitmap(&grid.preview()).ok();
+                    let preview = bitmap(grid.preview()).ok();
                     *cached = Some(Frost {
                         rect: r,
                         grid,
@@ -219,7 +219,7 @@ impl Mark {
                             rgb: vec![0; width * height * 3],
                         };
                         layer.grid.paint(&mut patch, 0, 0);
-                        full = bitmap(&patch)?;
+                        full = bitmap(patch)?;
                         Some(&full)
                     } else {
                         layer.preview.as_ref()

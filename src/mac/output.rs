@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -29,22 +29,37 @@ impl Pending {
             .map_err(|e| e.to_string())?;
         let stem = format!("Snaploom-{}", now.as_millis());
         let temp = dir.join(format!(".{stem}.part"));
+        Self::open(temp, dir.join(format!("{stem}.{ext}")))
+    }
+    fn open(temp: PathBuf, target: PathBuf) -> Result<(Self, BufWriter<File>)> {
         let file = File::options()
             .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&temp)
             .map_err(|e| e.to_string())?;
-        Ok((
-            Self(temp, dir.join(format!("{stem}.{ext}"))),
-            BufWriter::new(file),
-        ))
+        Ok((Self(temp, target), BufWriter::new(file)))
     }
     fn commit(self, mut writer: BufWriter<File>) -> Result<PathBuf> {
         writer.flush().map_err(|e| e.to_string())?;
         fs::rename(&self.0, &self.1).map_err(|e| e.to_string())?;
         Ok(self.1.clone())
     }
+}
+
+// Copy the finished encoding, never the preview or the GIF poster. A failed
+// write must leave both the original and any previous destination intact.
+pub fn save_copy(source: &Path, target: &Path) -> Result<()> {
+    let mut input = File::open(source).map_err(|e| e.to_string())?;
+    if source == target {
+        return Ok(());
+    }
+    let stamp = UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?.as_nanos();
+    let temp = target.with_file_name(format!(".snaploom-{stamp}.part"));
+    let (file, mut writer) = Pending::open(temp, target.to_owned())?;
+    std::io::copy(&mut input, &mut writer).map_err(|e| e.to_string())?;
+    file.commit(writer)?;
+    Ok(())
 }
 impl Drop for Pending {
     fn drop(&mut self) {
