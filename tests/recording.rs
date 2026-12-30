@@ -66,7 +66,28 @@ mod capture {
 
 fn record(frames: Vec<Image>, gif: bool, cancel: bool) -> Option<Saved> {
     let (tx, rx) = mpsc::channel();
-    output::record(capture::Region(frames, tx, cancel), gif, rx, |_| {}).unwrap()
+    let first = frames[0].clone();
+    let got_preview = std::cell::Cell::new(false);
+    let result = output::record(capture::Region(frames, tx, cancel), gif, rx, |report| {
+        use output::Report;
+        match report {
+            Report::Preview(height, preview) => {
+                assert!(!gif);
+                if !got_preview.replace(true) {
+                    assert_eq!(height, first.height);
+                    assert_eq!(preview.rgb, first.rgb);
+                }
+            }
+            Report::Gif(elapsed) => {
+                assert!(gif && elapsed <= 60);
+            }
+            Report::Gap => panic!("unexpected gap"),
+            Report::Saving => assert!(!cancel),
+        }
+    })
+    .unwrap();
+    assert_eq!(got_preview.get(), !gif);
+    result
 }
 fn png(image: &Image) -> Vec<u8> {
     let mut bytes = Vec::new();

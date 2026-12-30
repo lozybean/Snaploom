@@ -22,6 +22,16 @@ impl Mosaic {
         h: usize,
         scale: f64,
     ) -> Option<Self> {
+        Self::effect(source, [x, y, w, h], scale, 50, false)
+    }
+
+    pub fn effect(
+        source: &Image,
+        [x, y, w, h]: [usize; 4],
+        scale: f64,
+        strength: u8,
+        blur: bool,
+    ) -> Option<Self> {
         let width = w.min(source.width.saturating_sub(x));
         let height = h.min(source.height.saturating_sub(y));
         if width == 0 || height == 0 {
@@ -30,7 +40,8 @@ impl Mosaic {
 
         // Divide the entire rectangle evenly: a thin last column should
         // never expose a sliver of unprocessed text along the edge.
-        let block = (12. * scale.clamp(1., 4.)).round() as usize;
+        let span = 4. + 16. * strength.min(100) as f64 / 100.;
+        let block = (span * scale.clamp(1., 4.) * if blur { 0.5 } else { 1. }).round() as usize;
         let columns = (width / block.max(1)).max(1);
         let rows = (height / block.max(1)).max(1);
         let mut colors = Vec::with_capacity(columns * rows);
@@ -52,6 +63,29 @@ impl Mosaic {
                 let n = ((right - left) * (bottom - top)) as u32;
                 // A small neutral lift gives dark areas a frosted finish.
                 colors.push(sum.map(|v| ((v * 19 + 255 * n + 10 * n) / (20 * n)) as u8));
+            }
+        }
+        if blur {
+            // Separable blur over the opaque cell averages; never blend
+            // sensitive source pixels back into the smoothed result.
+            let mut temp = colors.clone();
+            for _ in 0..3 {
+                for y in 0..rows {
+                    for x in 0..columns {
+                        let i = y * columns + x;
+                        let left = i - usize::from(x > 0);
+                        let right = i + usize::from(x + 1 < columns);
+                        temp[i] = mix(colors[i], mix(colors[left], colors[right], 128), 128);
+                    }
+                }
+                for y in 0..rows {
+                    for x in 0..columns {
+                        let i = y * columns + x;
+                        let top = i - columns * usize::from(y > 0);
+                        let bottom = i + columns * usize::from(y + 1 < rows);
+                        colors[i] = mix(temp[i], mix(temp[top], temp[bottom], 128), 128);
+                    }
+                }
             }
         }
         Some(Self {
@@ -135,6 +169,24 @@ mod tests {
             height,
             rgb: vec![v; 3 * width * height],
         }
+    }
+
+    #[test]
+    fn adjustable_block_size_and_blur() {
+        let mut img = solid(120, 24, 0);
+        for row in img.rgb.chunks_exact_mut(120 * 3) {
+            row[60 * 3..].fill(255)
+        }
+        let patch =
+            |strength, blur| Mosaic::effect(&img, [0, 0, 120, 24], 1., strength, blur).unwrap();
+        let (fine, coarse, blur) = (patch(10, false), patch(100, false), patch(100, true));
+        assert!(fine.columns > coarse.columns);
+        let mut a = img.clone();
+        let mut b = img.clone();
+        coarse.paint(&mut a, 0, 0);
+        blur.paint(&mut b, 0, 0);
+        assert!(b.rgb[49 * 3] > a.rgb[49 * 3]);
+        assert!(b.rgb[70 * 3] < a.rgb[70 * 3]);
     }
 
     #[test]

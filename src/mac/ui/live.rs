@@ -1,0 +1,300 @@
+//! Recording controls and click-through preview are separate from the screen
+//! stream. ScreenCaptureKit excludes our process, even for edge-to-edge crops.
+use super::*;
+use crate::mac::{action, output::Report};
+use dispatch2::{DispatchQueue, DispatchTime};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGEvent, CGEventTapLocation, CGPreflightPostEventAccess,
+    CGRequestPostEventAccess, CGScrollEventUnit,
+};
+use snaploom::auto_scroll::{AutoScroll, Step};
+use std::{
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+fn current() -> Option<Rc<LiveUI>> {
+    STATE.with_borrow(|s| s.live.clone())
+}
+fn front() -> Option<i32> {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
+}
+const BAR_H: f64 = 40.;
+const BAR_W: f64 = 332.;
+pub(in crate::mac) struct LiveUI {
+    bar: Retained<Panel>,
+    buttons: Retained<Controls>,
+    preview: Option<(Retained<Panel>, Retained<Thumbnail>)>,
+    area: Region,
+    side: NSRect,
+    gif: bool,
+    height: Cell<usize>,
+    title: RefCell<String>,
+    automatic: RefCell<AutoScroll>,
+    token: Cell<u64>,
+    owner: Cell<Option<i32>>,
+    gap: Cell<bool>,
+    saving: Cell<bool>,
+}
+impl LiveUI {
+    pub(in crate::mac) fn new(frame: NSRect, area: Region, gif: bool) -> Rc<Self> {
+        let screen = NSScreen::screens(main_thread())
+            .iter()
+            .find(|s| inside(s.frame(), frame.mid()))
+            .map(|s| s.visibleFrame())
+            .unwrap_or(frame);
+        let left = screen.origin.x + 8.;
+        let right = screen.origin.x + screen.size.width - 8.;
+        let bottom = screen.origin.y + 8.;
+        let top = screen.origin.y + screen.size.height - 8.;
+        let w = if gif { 222. } else { BAR_W };
+        let x = (frame.max().x - w).clamp(left, (right - w).max(left));
+        let y = if frame.origin.y - bottom >= BAR_H + 10. {
+            frame.origin.y - BAR_H - 10.
+        } else if top - frame.max().y >= BAR_H + 10. {
+            frame.max().y + 10.
+        } else {
+            bottom
+        };
+        let bar = Panel::make(rect(x, y, w, BAR_H), NSPopUpMenuWindowLevel);
+        bar.setHasShadow(true);
+        let b = Controls::alloc(main_thread());
+        let buttons: Retained<Controls> = unsafe { msg_send![b,initWithFrame:rect(0.,0.,w,BAR_H)] };
+        bar.setContentView(Some(&buttons));
+        let (l, r) = (frame.origin.x - left - 10., right - frame.max().x - 10.);
+        let width = l.max(r).clamp(108., 240.);
+        let sx = if r >= width {
+            frame.max().x + 10.
+        } else if l >= width {
+            frame.origin.x - width - 10.
+        } else {
+            right - width
+        };
+        let base = if y < frame.max().y {
+            bottom.max(y + BAR_H + 10.)
+        } else {
+            bottom
+        };
+        let ceiling = if y >= frame.max().y { y - 10. } else { top };
+        let side = rect(sx, base, width, (ceiling - base).max(30.));
+        let preview = (!gif).then(|| {
+            let window = Panel::make(side, NSStatusWindowLevel);
+            window.setIgnoresMouseEvents(true);
+            window.setHasShadow(true);
+            let v = Thumbnail::alloc(main_thread()).set_ivars(RefCell::new(None));
+            let view: Retained<Thumbnail> = unsafe {
+                msg_send![super(v),initWithFrame:NSRect::new(NSPoint::new(0.,0.),side.size)]
+            };
+            window.setContentView(Some(&view));
+            (window, view)
+        });
+        Rc::new(Self {
+            bar,
+            buttons,
+            preview,
+            side,
+            area,
+            gif,
+            height: Cell::new(0),
+            title: RefCell::new("准备中…".into()),
+            token: Cell::new(0),
+            owner: Cell::new(None),
+            automatic: RefCell::default(),
+            gap: Cell::new(false),
+            saving: Cell::new(false),
+        })
+    }
+    pub(in crate::mac) fn show(&self) {
+        self.bar.orderFrontRegardless();
+    }
+    fn title(&self, s: String) {
+        self.title.replace(s);
+        self.buttons.setNeedsDisplay(true)
+    }
+    pub(in crate::mac) fn update(&self, report: Report) {
+        if self.saving.get() {
+            return;
+        }
+        match report {
+            Report::Preview(height, img) => {
+                self.height.set(height);
+                self.gap.set(false);
+                self.title(format!("{height} px"));
+                if let Some((window, view)) = &self.preview
+                    && let Ok(b) = bitmap(&img)
+                {
+                    let (w, h) = (img.width as f64, img.height as f64);
+                    let factor = (self.side.size.width / w).min(self.side.size.height / h);
+                    let (w, h) = ((w * factor).round().max(1.), (h * factor).round().max(1.));
+                    let y = self
+                        .side
+                        .origin
+                        .y
+                        .max(self.side.origin.y + (self.side.size.height - h) * 0.28);
+                    let frame = rect(self.side.origin.x, y, w, h);
+                    view.ivars().replace(Some(b));
+                    window.setFrame_display(frame, true);
+                    view.setNeedsDisplay(true);
+                    if !window.isVisible() {
+                        window.orderFrontRegardless()
+                    }
+                }
+            }
+            Report::Gap => {
+                self.gap.set(true);
+                self.pause("未接上 · 稍回滚");
+            }
+            Report::Gif(elapsed) => {
+                self.title(format!("GIF  {:02}:{:02}", elapsed / 60, elapsed % 60))
+            }
+            Report::Saving => self.stop(),
+        }
+    }
+    pub(in crate::mac) fn close(&self) {
+        self.token.set(0);
+        self.bar.orderOut(None);
+        if let Some((w, _)) = &self.preview {
+            w.orderOut(None)
+        }
+    }
+    pub(in crate::mac) fn stop(&self) {
+        self.saving.set(true);
+        self.pause("正在结束…")
+    }
+    fn pause(&self, title: &str) {
+        self.token.set(0);
+        self.title(title.into())
+    }
+    fn toggle(&self) {
+        if self.token.get() != 0 {
+            self.pause("已暂停");
+            return;
+        }
+        if self.gif || self.saving.get() || self.gap.get() {
+            return;
+        }
+        // This opt-in button is the only point that requests event access.
+        if !CGPreflightPostEventAccess() && !CGRequestPostEventAccess() {
+            self.pause("需辅助功能权限");
+            return;
+        }
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        let token = SERIAL.fetch_add(1, Ordering::Relaxed);
+        self.automatic.replace(AutoScroll::default());
+        self.owner.set(front());
+        self.token.set(token);
+        self.title("自动滚动中".into());
+        schedule(token);
+    }
+    fn tick(&self, token: u64) {
+        if self.token.get() != token || self.saving.get() {
+            return;
+        }
+        if self.owner.get().is_none()
+            || front() != self.owner.get()
+            || !CGPreflightPostEventAccess()
+        {
+            self.pause("已暂停");
+            return;
+        }
+        let r = self.area.rect;
+        let step = self
+            .automatic
+            .borrow_mut()
+            .next_step(self.height.get(), r.size.height);
+        match step {
+            Step::Wait => {}
+            Step::Pause => {
+                self.pause("未再滚动 · 已停");
+                return;
+            }
+            Step::Scroll(delta) => {
+                let display = CGDisplayBounds(self.area.display);
+                let point =
+                    NSPoint::new(display.origin.x + r.mid().x, display.origin.y + r.mid().y);
+                if !inside(display, point) {
+                    self.pause("屏幕已变更");
+                    return;
+                }
+                let Some(event) = CGEvent::new_scroll_wheel_event2(
+                    None,
+                    CGScrollEventUnit::Pixel,
+                    1,
+                    delta,
+                    0,
+                    0,
+                ) else {
+                    self.pause("请手动滚动");
+                    return;
+                };
+                CGEvent::set_location(Some(&event), point);
+                CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+            }
+        }
+        schedule(token)
+    }
+}
+fn schedule(token: u64) {
+    let _ = DispatchQueue::main().after(
+        DispatchTime::try_from(Duration::from_millis(300)).unwrap(),
+        move || {
+            if let Some(ui) = current() {
+                ui.tick(token)
+            }
+        },
+    );
+}
+
+define_class!(
+    #[unsafe(super=NSView)]
+    #[thread_kind=MainThreadOnly]
+    #[name="SnaploomThumbnail"]
+    #[ivars=RefCell<Option<Retained<NSImage>>>]
+    struct Thumbnail;
+    impl Thumbnail {
+        #[unsafe(method(drawRect:))]
+        fn draw(&self,_:NSRect){
+            if let Some(img)=&*self.ivars().borrow(){img.drawInRect(self.bounds())}
+        }
+    }
+);
+define_class!(
+    #[unsafe(super=NSView)]
+    #[thread_kind=MainThreadOnly]
+    #[name="SnaploomLiveControls"]
+    struct Controls;
+    impl Controls {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts(&self,_:*mut NSEvent)->bool{true}
+        #[unsafe(method(drawRect:))]
+        fn draw(&self,_:NSRect){
+            let Some(ui)=current() else{return};
+            let width=self.bounds().size.width;
+            let ink=color(0.12,0.15,0.2,1.);
+            pill(self.bounds(),9.,&NSColor::whiteColor());
+            text(&ui.title.borrow(),rect(4.,0.,114.,40.),&ink);
+            if !ui.gif {
+                let active=ui.token.get()!=0;
+                let blue=toolbar::blue();
+                pill(rect(119.,5.,101.,30.),6.,&color(0.90,0.94,1.,1.));
+                text(if active {"Ⅱ  暂停"} else {"↓  自动滚动"},rect(119.,5.,101.,30.),&blue);
+            }
+            text("取消",rect(width-108.,0.,48.,40.),&ink);
+            pill(rect(width-57.,5.,51.,30.),6.,&toolbar::blue());
+            text("完成",rect(width-57.,5.,51.,30.),&NSColor::whiteColor());
+        }
+        #[unsafe(method(mouseDown:))]
+        fn down(&self,e:&NSEvent){
+            let Some(ui)=current() else{return};
+            if ui.saving.get(){return}
+            let x=e.locationInWindow().x;
+            let width=self.bounds().size.width;
+            if x>=width-59. {action(5)}
+            else if x>=width-109.{action(6)}
+            else if !ui.gif && x>=119.{ui.toggle()}
+        }
+    }
+);

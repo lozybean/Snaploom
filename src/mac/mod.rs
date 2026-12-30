@@ -8,7 +8,7 @@ mod ui;
 use capture::Region;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::{
-    AnyThread, MainThreadOnly, define_class, msg_send,
+    MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::ProtocolObject,
     sel,
@@ -23,12 +23,11 @@ use std::{cell::RefCell, fs, path::PathBuf, sync::mpsc, time::Duration};
 #[derive(Default)]
 struct State {
     status: Option<Retained<NSStatusItem>>,
-    controls: Vec<Retained<NSMenuItem>>,
+    live: Option<std::rc::Rc<ui::LiveUI>>,
     overlay: Option<Retained<ui::Panel>>,
     pins: Vec<Retained<ui::Panel>>,
     recording: Option<mpsc::Sender<Command>>,
     busy: bool,
-    revision: u64,
 }
 
 thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
@@ -46,54 +45,17 @@ fn message(text: &str) {
     alert.runModal();
 }
 
-fn status(text: &str) {
-    let item = STATE.with_borrow_mut(|state| {
-        state.revision += 1;
-        state.status.clone()
-    });
-    if let Some(button) = item.and_then(|item| item.button(main_thread())) {
-        if text.is_empty() {
-            button.setImagePosition(NSCellImagePosition::ImageOnly);
-            button.setTitle(ns_string!(""));
-            let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                ns_string!("viewfinder"),
-                Some(ns_string!("Snaploom 截图")),
-            );
-            button.setImage(icon.as_deref());
-        } else {
-            button.setImage(None);
-            button.setImagePosition(NSCellImagePosition::NoImage);
-            button.setTitle(&NSString::from_str(text));
-        }
-    }
-}
-
 fn done(result: Result<String>) {
-    STATE.with_borrow_mut(|s| {
+    let live = STATE.with_borrow_mut(|s| {
         s.busy = false;
         s.recording = None;
-        for item in &s.controls {
-            item.setHidden(true)
-        }
+        s.live.take()
     });
-    settings::refresh_menu();
-    match result {
-        Ok(text) => {
-            status(&text);
-            let revision = STATE.with_borrow(|s| s.revision);
-            let _ = DispatchQueue::main().after(
-                DispatchTime::try_from(Duration::from_secs(2)).unwrap(),
-                move || {
-                    if STATE.with_borrow(|s| s.revision) == revision {
-                        status("")
-                    }
-                },
-            );
-        }
-        Err(e) => {
-            status("");
-            message(&e);
-        }
+    if let Some(live) = live {
+        live.close()
+    }
+    if let Err(e) = result {
+        message(&e)
     }
 }
 
@@ -120,7 +82,7 @@ fn display() -> Result<(Region, NSRect)> {
     ))
 }
 
-fn begin(mode: isize) {
+fn begin() {
     if !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
         message(
             "请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中允许 Snaploom 录屏，然后退出并重新打开应用。Snaploom 不采集音频。",
@@ -136,7 +98,7 @@ fn begin(mode: isize) {
     std::thread::spawn(move || {
         let image = autoreleasepool(|_| capture::still(area));
         DispatchQueue::main().exec_async(move || {
-            match image.and_then(|i| ui::select(i, area, frame, mode)) {
+            match image.and_then(|i| ui::select(i, area, frame)) {
                 Ok(panel) => STATE.with_borrow_mut(|s| s.overlay = Some(panel)),
                 Err(e) => done(Err(e)),
             }
@@ -154,7 +116,6 @@ fn dismiss() {
 fn cancel() {
     dismiss();
     STATE.with_borrow_mut(|s| s.busy = false);
-    status("");
 }
 
 fn output_directory() -> Result<PathBuf> {
@@ -166,12 +127,11 @@ fn output_directory() -> Result<PathBuf> {
 
 fn export(image: Image, frame: NSRect, kind: ui::Tool) {
     dismiss();
-    if matches!(kind, ui::Tool::Pin | ui::Tool::Float) {
+    if kind == ui::Tool::Pin {
         match ui::bitmap(&image) {
             Ok(bitmap) => {
-                let pinned = kind == ui::Tool::Pin;
-                ui::pin(bitmap, frame, pinned);
-                done(Ok(if pinned { "已固定" } else { "已贴图" }.into()))
+                ui::pin(bitmap, frame);
+                done(Ok("已固定".into()))
             }
             Err(e) => done(Err(e)),
         }
@@ -198,20 +158,32 @@ fn export(image: Image, frame: NSRect, kind: ui::Tool) {
 fn record(area: Region, frame: NSRect, gif: bool) {
     dismiss();
     let panel = ui::indicator(frame, gif);
+    let live = ui::LiveUI::new(frame, area, gif);
     let (tx, rx) = mpsc::channel();
     STATE.with_borrow_mut(|s| {
         s.overlay = Some(panel);
+        s.live = Some(live.clone());
         s.recording = Some(tx);
-        for item in &s.controls {
-            item.setHidden(false)
-        }
     });
-    settings::refresh_menu();
-    status("准备中");
+    live.show();
     std::thread::spawn(move || {
+        // Coalesce thumbnail updates if AppKit is busy (e.g. a permission dialog).
+        // There is at most one pending frame on either side of the stitcher.
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
         let result = autoreleasepool(|_| {
-            output::record(area, gif, rx, |text| {
-                DispatchQueue::main().exec_async(move || status(&text));
+            output::record(area, gif, rx, |update| {
+                if latest.lock().unwrap().replace(update).is_some() {
+                    return;
+                }
+                let next = latest.clone();
+                DispatchQueue::main().exec_async(move || {
+                    let update = next.lock().unwrap().take();
+                    if let Some(update) = update
+                        && let Some(ui) = STATE.with_borrow(|s| s.live.clone())
+                    {
+                        ui.update(update)
+                    }
+                });
             })
         });
         DispatchQueue::main().exec_async(move || {
@@ -225,19 +197,22 @@ fn record(area: Region, frame: NSRect, gif: bool) {
 }
 
 fn action(id: isize) {
-    if (1..=4).contains(&id) && settings::intercept(id) {
+    if id == 1 && settings::intercept() {
         return;
     }
-    let recording = STATE.with_borrow(|s| s.recording.clone());
-    if let Some(tx) = recording {
-        if matches!(id, 1..=3 | 5 | 6) {
-            let _ = tx.send(if id == 6 {
-                Command::Cancel
-            } else {
-                Command::Finish
-            });
-        } else if id == 9 {
-            message("请先结束或取消录制。")
+    let active = STATE.with_borrow(|s| s.recording.clone().zip(s.live.clone()));
+    if let Some((tx, live)) = active {
+        match id {
+            5 | 6 => {
+                live.stop();
+                let _ = tx.send(if id == 6 {
+                    Command::Cancel
+                } else {
+                    Command::Finish
+                });
+            }
+            9 => message("请先结束或取消录制。"),
+            _ => {}
         }
         return;
     }
@@ -255,39 +230,7 @@ fn action(id: isize) {
         return;
     }
     match id {
-        1..=3 => begin(id),
-        4 => {
-            let Some(image) =
-                NSImage::initWithPasteboard(NSImage::alloc(), &NSPasteboard::generalPasteboard())
-            else {
-                return message("剪贴板里没有可用的图片。");
-            };
-            let Ok((_, screen)) = display() else { return };
-            let size = image.size();
-            if size.width < 1. || size.height < 1. {
-                return;
-            }
-            let scale = (screen.size.width * 0.65 / size.width)
-                .min(screen.size.height * 0.65 / size.height)
-                .min(1.);
-            let (w, h) = (size.width * scale, size.height * scale);
-            ui::pin(
-                image,
-                ui::rect(
-                    screen.origin.x + (screen.size.width - w) * 0.5,
-                    screen.origin.y + (screen.size.height - h) * 0.5,
-                    w,
-                    h,
-                ),
-                false,
-            )
-        }
-        7 => {
-            let pins = STATE.with_borrow_mut(|s| std::mem::take(&mut s.pins));
-            for panel in pins {
-                panel.orderOut(None)
-            }
-        }
+        1 => begin(),
         8 => match output_directory() {
             Ok(path) => {
                 NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(
@@ -298,7 +241,7 @@ fn action(id: isize) {
         },
         11 => settings::show(),
         10 => message(
-            "拖动蓝色圆点调整选区。悬停图标可查看快捷键。M 打马赛克，T 输入文字，⌘Z 撤销，⇧⌘Z 重做。回车复制，S 保存并复制，Esc 取消。\n\nF 固定，P 普通贴图。两种贴图均可拖动，双击或右键关闭。点击右上角大头针或按住 ⌥ 单击切换固定。普通贴图可滚轮缩放，⌥ 滚轮调整透明度。\n\n长图框选后向下滚动，菜单栏会显示已拼接的高度。长图或 GIF 再次按截图快捷键即可保存并复制。\n\n可在设置里修改全局快捷键或隐藏菜单栏图标。重新打开应用即可进入设置。",
+            "框选后点图标展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制，下载按钮保存并复制。Esc 取消。\n\n高亮可突出多个区域。水印输入文字后回车确认。固定的图片可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n长图可以手动向下滚动，也可以点击自动滚动。首次自动滚动需允许辅助功能。长图和 GIF 在选区旁点击完成即可保存并复制。\n\n隐藏菜单栏图标后，重新打开应用即可进入设置。",
         ),
         _ => {}
     }
@@ -316,8 +259,7 @@ define_class!(
             let mtm=main_thread();
             let menu=NSMenu::new(mtm);
             for (id,name) in [
-                (5,"结束并保存"),(6,"取消录制"),(1,"区域截图"),(2,"滚动长截图"),
-                (3,"录制 GIF"),(0,""),(4,"贴出剪贴板"),(7,"关闭所有贴图"),
+                (1,"截图"),
                 (0,""),(11,"设置…"),(8,"打开截图文件夹"),(10,"使用说明"),(9,"退出 Snaploom")
             ] {
                 if id==0 {menu.addItem(&NSMenuItem::separatorItem(mtm));continue}
@@ -325,21 +267,21 @@ define_class!(
                     NSMenuItem::alloc(mtm),&NSString::from_str(name),Some(sel!(choose:)),ns_string!(""))};
                 item.setTag(id);
                 unsafe {item.setTarget(Some(self))};
-                if matches!(id,5|6){
-                    item.setHidden(true);
-                    STATE.with_borrow_mut(|s|s.controls.push(item.clone()));
-                }
                 menu.addItem(&item);
             }
             let item=NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
             item.setMenu(Some(&menu));
+            if let Some(button)=item.button(mtm){
+                let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    ns_string!("viewfinder"), Some(ns_string!("Snaploom 截图")));
+                button.setImagePosition(NSCellImagePosition::ImageOnly);
+                button.setImage(icon.as_deref());
+            }
             STATE.with_borrow_mut(|s|s.status=Some(item));
-            status("");
             settings::refresh_menu();
-            let failed=hotkey::install();
-            if !failed.is_empty(){
+            if let Err(e)=hotkey::install(){
                 settings::show();
-                message(&format!("以下快捷键无法注册，可在设置中更换。\n{}",failed.join("、")));
+                message(&e);
             } else if settings::hidden() {
                 settings::show();
             }

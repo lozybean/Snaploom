@@ -79,15 +79,49 @@ impl Scroll {
         Update::Added(dy)
     }
 
+    fn bands(&self) -> impl Iterator<Item = &[u8]> {
+        self.strips.iter().map(Vec::as_slice).chain(std::iter::once(
+            &self.last.rgb[self.last_start * self.last.width * 3..],
+        ))
+    }
+
+    /// Sample directly from the stitched strips. No full-length bitmap is
+    /// allocated, including for 36 MP documents.
+    pub fn preview(&self, max_w: usize, max_h: usize) -> Image {
+        let w = self.last.width;
+        let factor = (max_w as f64 / w as f64)
+            .min(max_h as f64 / self.height as f64)
+            .min(1.);
+        let width = (w as f64 * factor).round().max(1.) as usize;
+        let height = (self.height as f64 * factor).round().max(1.) as usize;
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        let mut first = 0;
+        let mut y = 0;
+        for band in self.bands() {
+            let end = first + band.len() / (w * 3);
+            while y < height {
+                let row = if height > 1 {
+                    y * (self.height - 1) / (height - 1)
+                } else {
+                    self.height - 1
+                };
+                if row >= end {
+                    break;
+                }
+                let start = (row - first) * w;
+                for x in 0..width {
+                    let index = (start + (2 * x + 1) * w / (2 * width)) * 3;
+                    rgb.extend_from_slice(&band[index..index + 3]);
+                }
+                y += 1;
+            }
+            first = end;
+        }
+        Image { width, height, rgb }
+    }
+
     pub fn png(&self, writer: impl Write) -> Result<()> {
-        write_png(
-            writer,
-            self.last.width,
-            self.height,
-            self.strips.iter().map(Vec::as_slice).chain(std::iter::once(
-                &self.last.rgb[self.last_start * self.last.width * 3..],
-            )),
-        )
+        write_png(writer, self.last.width, self.height, self.bands())
     }
 }
 
@@ -215,6 +249,15 @@ mod tests {
 
     fn assert_pixels(s: &Scroll, img: &Image) {
         assert_eq!(s.height(), img.height);
+        assert!(s.preview(img.width, img.height).rgb == img.rgb);
+        let thumb = s.preview(64, 130);
+        assert!(thumb.width <= 64 && thumb.height <= 130);
+        assert_eq!(thumb.rgb.len(), thumb.width * thumb.height * 3);
+        let last = (img.height - 1) * img.width * 3 + (img.width / (2 * thumb.width)) * 3;
+        assert_eq!(
+            &thumb.rgb[(thumb.height - 1) * thumb.width * 3..][..3],
+            &img.rgb[last..last + 3]
+        );
         let mut png = Vec::new();
         s.png(&mut png).unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(png))

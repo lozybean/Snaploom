@@ -67,6 +67,13 @@ pub enum Command {
     Cancel,
 }
 
+pub enum Report {
+    Preview(usize, snaploom::Image),
+    Gap,
+    Gif(u64),
+    Saving,
+}
+
 // A failed comparison is transient until the stream has had time to
 // catch up. Check on idle timeouts too: a static screen sends no new frame.
 #[derive(Default)]
@@ -77,8 +84,19 @@ struct Progress {
     last_report: Option<Instant>,
 }
 
+#[derive(Debug, PartialEq)]
+enum DisplayChange {
+    Gap,
+    Refresh,
+}
+
 impl Progress {
-    fn update(&mut self, now: Instant, change: Option<Update>, height: usize) -> Option<String> {
+    fn update(
+        &mut self,
+        now: Instant,
+        change: Option<Update>,
+        height: usize,
+    ) -> Option<DisplayChange> {
         match change {
             Some(Update::Uncertain) => {
                 self.gap.get_or_insert(now);
@@ -91,11 +109,11 @@ impl Progress {
         if let Some(start) = self.gap {
             if !self.alerted && now.duration_since(start) >= Duration::from_millis(450) {
                 self.alerted = true;
-                return Some("未接上 · 稍向上滚".into());
+                return Some(DisplayChange::Gap);
             }
             return None;
         }
-        // Don't update the macOS menu bar for every captured frame.
+        // Don't update the preview for every captured frame.
         let ready = self
             .last_report
             .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(125));
@@ -103,7 +121,7 @@ impl Progress {
             self.alerted = false;
             self.last_height = height;
             self.last_report = Some(now);
-            return Some(format!("长图  {height} px"));
+            return Some(DisplayChange::Refresh);
         }
         None
     }
@@ -113,8 +131,14 @@ pub fn record(
     area: Region,
     gif: bool,
     rx: Receiver<Command>,
-    report: impl Fn(String),
+    report: impl Fn(Report),
 ) -> Result<Option<Saved>> {
+    let preview = |s: &Scroll, change| {
+        report(match change {
+            DisplayChange::Gap => Report::Gap,
+            DisplayChange::Refresh => Report::Preview(s.height(), s.preview(480, 1200)),
+        });
+    };
     let live = Live::start(area, gif)?;
     let started = Instant::now();
     let mut first = None;
@@ -135,7 +159,7 @@ pub fn record(
             let elapsed = Instant::now().duration_since(t).as_secs();
             if gif && seconds != Some(elapsed) {
                 seconds = Some(elapsed);
-                report(format!("⏺ GIF  {elapsed} s"));
+                report(Report::Gif(elapsed));
             }
             if elapsed >= if gif { 60 } else { 300 } {
                 capped = true;
@@ -146,9 +170,9 @@ pub fn record(
         }
         let Ok((image, at)) = live.frames.recv_timeout(Duration::from_millis(100)) else {
             if let Some(s) = &scroll
-                && let Some(text) = progress.update(Instant::now(), None, s.height())
+                && let Some(refresh) = progress.update(Instant::now(), None, s.height())
             {
-                report(text);
+                preview(s, refresh);
             }
             continue;
         };
@@ -176,14 +200,16 @@ pub fn record(
                 capped = true;
                 break;
             }
-            if let Some(text) = progress.update(at, Some(change), height) {
-                report(text);
+            if let Some(refresh) = progress.update(at, Some(change), height)
+                && let Some(s) = &scroll
+            {
+                preview(s, refresh);
             }
         }
     }
     let end = Instant::now();
     drop(live);
-    report("正在保存".into());
+    report(Report::Saving);
     let path = if let Some((file, gif)) = animation {
         file.commit(gif.finish(end.duration_since(first.unwrap()))?)?
     } else if let Some(s) = scroll {
@@ -220,17 +246,20 @@ mod tests {
         assert_eq!(progress.update(at(20), Some(Update::Uncertain), 700), None);
         assert_eq!(progress.update(at(75), Some(Update::Added(50)), 750), None);
         assert_eq!(
-            progress.update(at(130), None, 750).as_deref(),
-            Some("长图  750 px")
+            progress.update(at(130), None, 750),
+            Some(DisplayChange::Refresh)
         );
         assert!(progress.gap.is_none());
         assert_eq!(progress.update(at(200), Some(Update::Uncertain), 750), None);
         assert_eq!(progress.update(at(630), Some(Update::Uncertain), 750), None);
-        assert!(progress.update(at(660), None, 750).is_some());
+        assert_eq!(
+            progress.update(at(660), None, 750),
+            Some(DisplayChange::Gap)
+        );
         assert_eq!(progress.update(at(800), None, 750), None);
         assert_eq!(
-            progress.update(at(810), Some(Update::Same), 750).as_deref(),
-            Some("长图  750 px")
+            progress.update(at(810), Some(Update::Same), 750),
+            Some(DisplayChange::Refresh)
         );
         assert!(progress.gap.is_none());
     }

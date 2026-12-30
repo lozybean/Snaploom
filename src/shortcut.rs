@@ -14,13 +14,7 @@ const FN_KEYS: [u32; 20] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Shortcut(pub u32, pub u32);
-pub const DEFAULTS: [Shortcut; 4] = [
-    Shortcut(0, CTRL | ALT),
-    Shortcut(1, CTRL | ALT),
-    Shortcut(5, CTRL | ALT),
-    Shortcut(35, CTRL | ALT),
-];
-pub const ACTIONS: [&str; 4] = ["区域截图", "滚动长截图", "录制 GIF", "贴出剪贴板"];
+pub const DEFAULT: Shortcut = Shortcut(0, CTRL | ALT);
 
 impl Shortcut {
     pub fn from_code(value: u32) -> Option<Self> {
@@ -72,12 +66,13 @@ mod tests {
     use super::*;
     #[test]
     fn validates_and_restores_shortcuts() {
-        assert_eq!(DEFAULTS.map(Shortcut::label), ["⌃⌥A", "⌃⌥S", "⌃⌥G", "⌃⌥P"]);
-        for key in DEFAULTS.into_iter().chain([
+        assert_eq!(DEFAULT.label(), "⌃⌥A");
+        for key in [
+            DEFAULT,
             Shortcut(35, CMD | SHIFT),
             Shortcut(122, 0),
             Shortcut(126, ALT),
-        ]) {
+        ] {
             assert_eq!(Shortcut::from_code(key.code()), Some(key));
         }
         assert_eq!(Shortcut::from_code(122).unwrap().label(), "F1");

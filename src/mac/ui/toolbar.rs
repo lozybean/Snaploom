@@ -9,47 +9,49 @@ pub enum Tool {
     Arrow,
     Pen,
     Highlighter,
-    Mosaic,
     Text,
     Erase,
-    Undo,
-    Redo,
+    Mosaic,
+    Spotlight,
+    Watermark,
+    Pin,
     Scroll,
     Gif,
-    Cancel,
-    Float,
-    Pin,
+    Undo,
+    Redo,
     Save,
+    Cancel,
     Copy,
 }
 use Tool::*;
-
-const BUTTONS: [(Tool, &str); 18] = [
-    (Box, "矩形  R"),
-    (Oval, "椭圆  O"),
-    (Line, "直线  I"),
-    (Arrow, "箭头  A"),
-    (Pen, "画笔  B"),
-    (Highlighter, "荧光笔  H"),
-    (Mosaic, "柔化马赛克  M"),
-    (Text, "文字  T"),
-    (Erase, "橡皮擦  E"),
+const BUTTONS: [(Tool, &str); 19] = [
+    (Box, "矩形"),
+    (Oval, "椭圆"),
+    (Line, "直线"),
+    (Arrow, "箭头"),
+    (Pen, "画笔"),
+    (Highlighter, "荧光笔"),
+    (Text, "文字"),
+    (Erase, "橡皮擦"),
+    (Mosaic, "马赛克与模糊"),
+    (Spotlight, "高亮"),
+    (Watermark, "水印"),
+    (Pin, "固定到屏幕"),
+    (Scroll, "滚动长截图"),
+    (Gif, "录制 GIF"),
     (Undo, "撤销  ⌘Z"),
     (Redo, "重做  ⇧⌘Z"),
-    (Scroll, "滚动长截图  L"),
-    (Gif, "录制 GIF  G"),
+    (Save, "保存并复制"),
     (Cancel, "取消  Esc"),
-    (Float, "普通贴图  P"),
-    (Pin, "固定到屏幕  F"),
-    (Save, "保存并复制  S"),
     (Copy, "复制  ↩"),
 ];
-pub(super) const PALETTE: [[u8; 3]; 6] = [
-    [245, 66, 67],
-    [255, 201, 24],
-    [31, 183, 112],
-    [44, 121, 255],
-    [27, 32, 41],
+const PALETTE: [[u8; 3]; 7] = [
+    [247, 68, 65],
+    [255, 194, 16],
+    [46, 187, 78],
+    [48, 109, 252],
+    [12, 13, 15],
+    [140, 149, 162],
     [255, 255, 255],
 ];
 pub(super) fn ink(index: usize, alpha: f64) -> Retained<NSColor> {
@@ -57,26 +59,351 @@ pub(super) fn ink(index: usize, alpha: f64) -> Retained<NSColor> {
     color(r as f64 / 255., g as f64 / 255., b as f64 / 255., alpha)
 }
 pub(super) fn blue() -> Retained<NSColor> {
-    color(0.2, 0.45, 0.99, 1.)
+    color(0.12, 0.36, 1., 1.)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Style {
+    pub ink: usize,
+    pub size: usize,
+    pub variant: usize,
+    pub percent: u8,
+    pub brush: bool,
+}
+impl Style {
+    pub fn defaults() -> [Self; BUTTONS.len() + 1] {
+        let mut all = [Self {
+            ink: 0,
+            size: 1,
+            variant: 0,
+            percent: 100,
+            brush: false,
+        }; BUTTONS.len() + 1];
+        let marker = &mut all[Highlighter as usize];
+        marker.ink = 1;
+        marker.percent = 40;
+        let spot = &mut all[Spotlight as usize];
+        spot.percent = 50;
+        spot.variant = 2;
+        let stamp = &mut all[Watermark as usize];
+        stamp.ink = 5;
+        stamp.percent = 30;
+        all[Mosaic as usize].percent = 65;
+        all
+    }
+    pub fn alpha(self) -> f64 {
+        self.percent as f64 / 100.
+    }
+    pub fn font_size(self) -> f64 {
+        [14., 19., 26.][self.size]
+    }
+    pub fn width(self, tool: Tool) -> f64 {
+        (match tool {
+            Highlighter => [9., 16., 24.],
+            Mosaic => [18., 32., 52.],
+            _ => [1.6, 3., 5.5],
+        })[self.size]
+    }
 }
 
 fn separator(t: Tool) -> bool {
-    matches!(t, Undo | Scroll | Cancel | Save)
+    matches!(t, Mosaic | Scroll | Undo)
 }
 fn bar(s: &Selection, r: NSRect) -> NSRect {
     let screen = s.screen.size;
-    let width = (32. * BUTTONS.len() as f64 + 4. * 9. + 12.).min(screen.width - 8.);
-    let x = (r.origin.x + r.size.width - width).clamp(4., screen.width - 4. - width);
-    let y = if r.origin.y >= 52. {
-        r.origin.y - 48.
-    } else if r.origin.y + r.size.height + 52. < screen.height {
-        r.origin.y + r.size.height + 8.
+    let width = (38. * BUTTONS.len() as f64 + 60.).min(screen.width - 12.);
+    let y = if r.origin.y >= 58. {
+        r.origin.y - 54.
+    } else if r.max().y + 60. < screen.height {
+        r.max().y + 10.
     } else {
         8.
     };
-    rect(x, y, width, 40.)
+    let p = s.bar_pos.unwrap_or(NSPoint::new(r.max().x - width, y));
+    rect(
+        p.x.clamp(6., (screen.width - 6. - width).max(6.)),
+        p.y.clamp(6., (screen.height - 50.).max(6.)),
+        width,
+        44.,
+    )
+}
+fn cells(bar: NSRect) -> impl Iterator<Item = (Tool, &'static str, NSRect)> {
+    let mut x = bar.origin.x + 26.;
+    let step = (bar.size.width - 60.) / BUTTONS.len() as f64;
+    BUTTONS.into_iter().map(move |(tool, name)| {
+        if separator(tool) {
+            x += 9.
+        }
+        let r = rect(x, bar.origin.y + 6., step, 32.);
+        x += step;
+        (tool, name, r)
+    })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OptionItem {
+    Size(usize),
+    Color(usize),
+    Variant(usize, &'static str),
+    Brush(bool),
+    Slider(&'static str),
+    Field,
+    Divider,
+}
+impl OptionItem {
+    fn width(self) -> f64 {
+        match self {
+            Self::Size(_) => 30.,
+            Self::Color(_) => 29.,
+            Self::Variant(_, _) | Self::Brush(_) => 44.,
+            Self::Slider(_) => 206.,
+            Self::Field => 164.,
+            Self::Divider => 14.,
+        }
+    }
+}
+
+struct Submenu {
+    frame: NSRect,
+    anchor: f64,
+    below: bool,
+    items: Vec<(OptionItem, NSRect)>,
+}
+fn submenu(s: &Selection, r: NSRect) -> Option<Submenu> {
+    use OptionItem::*;
+    let mut options = vec![];
+    let mut variants = |names: &[&'static str]| {
+        options.extend(names.iter().enumerate().map(|(i, name)| Variant(i, name)));
+        options.push(Divider);
+    };
+    let t = s.tool;
+    match t {
+        Box | Oval => variants(&["描边", "虚线", "填充"]),
+        Line => variants(&["实线", "虚线"]),
+        Arrow => variants(&["单向", "双向"]),
+        Text => variants(&["常规", "粗体"]),
+        Mosaic => {
+            variants(&["色块", "模糊"]);
+            options.extend([Brush(false), Brush(true), Divider]);
+        }
+        Spotlight => variants(&["矩形", "椭圆", "圆角"]),
+        Watermark => options.extend([Field, Divider]),
+        Pen | Highlighter => {}
+        _ => return None,
+    }
+    if !matches!(t, Spotlight | Watermark) && (t != Mosaic || s.style().brush) {
+        options.extend([Size(0), Size(1), Size(2), Divider]);
+    }
+    if matches!(t, Mosaic | Spotlight | Highlighter | Watermark) {
+        options.push(Slider(if t == Mosaic {
+            "模糊强度"
+        } else {
+            "不透明度"
+        }));
+        if matches!(t, Highlighter | Watermark) {
+            options.push(Divider)
+        }
+    }
+    if !matches!(t, Mosaic | Spotlight) {
+        options.extend((0..PALETTE.len()).map(Color))
+    }
+    let tray = bar(s, r);
+    let anchor = cells(tray).find(|v| v.0 == t)?.2.mid().x;
+    let below = tray.origin.y >= 60.
+        && (tray.origin.y < r.origin.y
+            || tray.max().y + 60. > s.screen.size.height
+            || s.bar_pos.is_some());
+    let y = if below {
+        tray.origin.y - 54.
+    } else {
+        tray.max().y + 10.
+    };
+    let ideal = options.iter().map(|i| i.width()).sum::<f64>();
+    let w = (ideal + 16.).min(s.screen.size.width - 12.);
+    let left = (anchor - w / 2.).clamp(6., (s.screen.size.width - w - 6.).max(6.));
+    let frame = rect(left, y, w, 44.);
+    let mut x = left + 8.;
+    let items = options
+        .into_iter()
+        .map(|i| {
+            let width = i.width() * (w - 16.) / ideal;
+            let cell = rect(x, y + 6., width, 32.);
+            x += width;
+            (i, cell)
+        })
+        .collect();
+    Some(Submenu {
+        frame,
+        anchor,
+        below,
+        items,
+    })
+}
+pub(super) fn field_rect(s: &Selection) -> Option<NSRect> {
+    if s.tool != Watermark {
+        return None;
+    }
+    let m = submenu(s, s.selected?)?;
+    let cell = m.items.first()?.1;
+    Some(rect(
+        cell.origin.x,
+        cell.origin.y + 3.,
+        cell.size.width,
+        26.,
+    ))
+}
+pub(super) enum Hit {
+    Button(Tool),
+    Choice(OptionItem),
+    Gap,
+    Grip(NSPoint),
+    Slider(NSRect),
+}
+fn track(cell: NSRect) -> NSRect {
+    rect(
+        cell.origin.x + cell.size.width * 0.35,
+        cell.mid().y - 1.,
+        cell.size.width * 0.42,
+        2.,
+    )
+}
+pub(super) fn hit(s: &Selection, r: NSRect, p: NSPoint) -> Option<Hit> {
+    let tray = bar(s, r);
+    if inside(tray, p) {
+        if p.x < tray.origin.x + 26. {
+            return Some(Hit::Grip(NSPoint::new(
+                p.x - tray.origin.x,
+                p.y - tray.origin.y,
+            )));
+        }
+        return Some(
+            cells(tray)
+                .find(|v| inside(v.2, p))
+                .map_or(Hit::Gap, |v| Hit::Button(v.0)),
+        );
+    }
+    let m = submenu(s, r)?;
+    if !inside(m.frame, p) {
+        return None;
+    }
+    for (i, cell) in m.items {
+        if inside(cell, p) {
+            return Some(if matches!(i, OptionItem::Slider(_)) {
+                let rail = track(cell);
+                if p.x >= rail.origin.x - 7. && p.x <= rail.max().x + 7. {
+                    Hit::Slider(rail)
+                } else {
+                    Hit::Gap
+                }
+            } else {
+                Hit::Choice(i)
+            });
+        }
+    }
+    Some(Hit::Gap)
+}
+
+fn dot(x: f64, y: f64, d: f64, tint: &NSColor) {
+    tint.setFill();
+    NSBezierPath::bezierPathWithOvalInRect(rect(x - d / 2., y - d / 2., d, d)).fill()
+}
+fn draw_options(m: &Submenu, s: &Selection) {
+    use OptionItem::*;
+    let style = s.style();
+    plate(m.frame);
+    let y = if m.below {
+        m.frame.max().y - 1.
+    } else {
+        m.frame.origin.y + 1.
+    };
+    let x = m
+        .anchor
+        .clamp(m.frame.origin.x + 14., m.frame.max().x - 14.);
+    let arrow = NSBezierPath::bezierPath();
+    arrow.moveToPoint(NSPoint::new(x - 8., y));
+    arrow.lineToPoint(NSPoint::new(x, y + if m.below { 7. } else { -7. }));
+    arrow.lineToPoint(NSPoint::new(x + 8., y));
+    NSColor::whiteColor().setFill();
+    arrow.fill();
+    let dark = color(0.13, 0.15, 0.19, 1.);
+    let muted = ink(5, 1.);
+    let blue = blue();
+    for &(option, cell) in &m.items {
+        let NSPoint { x, y } = cell.mid();
+        match option {
+            Size(i) => {
+                let tint = if style.size == i { &blue } else { &muted };
+                if s.tool == Text {
+                    text(["14", "19", "26"][i], cell, tint)
+                } else {
+                    dot(x, y, [6., 9., 13.][i], tint)
+                }
+            }
+            Color(i) => {
+                let chip = rect(x - 9., y - 9., 18., 18.);
+                pill(chip, 2.5, &ink(i, 1.));
+                if i == 6 {
+                    color(0.79, 0.81, 0.84, 1.).setStroke();
+                    let border =
+                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(chip, 2.5, 2.5);
+                    border.setLineWidth(0.9);
+                    border.stroke();
+                }
+                if style.ink == i {
+                    let line = NSBezierPath::bezierPath();
+                    line.moveToPoint(NSPoint::new(x - 5., y));
+                    line.lineToPoint(NSPoint::new(x - 1., y - 4.));
+                    line.lineToPoint(NSPoint::new(x + 6., y + 4.));
+                    if i == 6 || i == 1 {
+                        dark.setStroke()
+                    } else {
+                        NSColor::whiteColor().setStroke()
+                    }
+                    line.setLineWidth(1.7);
+                    line.stroke()
+                }
+            }
+            Divider => {
+                color(0.84, 0.85, 0.88, 1.).setFill();
+                NSBezierPath::fillRect(rect(x, y - 10., 1., 20.))
+            }
+            Variant(..) | Brush(_) => {
+                let (selected, label) = match option {
+                    Variant(i, label) => (style.variant == i, label),
+                    Brush(v) => (style.brush == v, if v { "涂抹" } else { "框选" }),
+                    _ => unreachable!(),
+                };
+                if selected {
+                    pill(
+                        rect(cell.origin.x + 2., y - 14., cell.size.width - 4., 28.),
+                        6.,
+                        &color(0.9, 0.93, 1., 1.),
+                    )
+                }
+                text(label, cell, if selected { &blue } else { &dark });
+            }
+            Slider(label) => {
+                let line = track(cell);
+                text(
+                    label,
+                    rect(cell.origin.x, y - 12., cell.size.width * 0.31, 24.),
+                    &dark,
+                );
+                pill(line, 1., &color(0.89, 0.90, 0.92, 1.));
+                let len = line.size.width * style.alpha();
+                pill(rect(line.origin.x, y - 1., len, 2.), 1., &blue);
+                dot(line.origin.x + len, y, 10., &blue);
+                dot(line.origin.x + len, y, 6., &NSColor::whiteColor());
+                text(
+                    &format!("{}%", style.percent),
+                    rect(line.max().x + 3., y - 12., cell.size.width * 0.22, 24.),
+                    &dark,
+                );
+            }
+            Field => {}
+        }
+    }
+}
 pub(super) fn dimensions(s: &Selection, r: NSRect) -> NSRect {
     let screen = s.screen.size;
     let top = r.origin.y + r.size.height;
@@ -98,57 +425,6 @@ pub(super) fn dimensions(s: &Selection, r: NSRect) -> NSRect {
     }
     rect(x, y, 136., 26.)
 }
-fn cells(bar: NSRect) -> impl Iterator<Item = (Tool, &'static str, NSRect)> {
-    let mut x = bar.origin.x + 6.;
-    let step = (bar.size.width - 48.) / BUTTONS.len() as f64;
-    BUTTONS.into_iter().map(move |(tool, name)| {
-        if separator(tool) {
-            x += 9.
-        }
-        let cell = rect(x, bar.origin.y + 4., step, 32.);
-        x += step;
-        (tool, name, cell)
-    })
-}
-fn palette(s: &Selection, r: NSRect) -> Option<NSRect> {
-    if !matches!(s.tool, Box | Oval | Line | Arrow | Pen | Highlighter | Text) {
-        return None;
-    }
-    let bar = bar(s, r);
-    let y = if bar.origin.y >= 45. && bar.origin.y < r.origin.y
-        || bar.origin.y + 84. > s.screen.size.height
-    {
-        bar.origin.y - 40.
-    } else {
-        bar.origin.y + 46.
-    };
-    Some(rect(bar.origin.x, y, 185., 34.))
-}
-pub(super) enum Hit {
-    Button(Tool),
-    Color(usize),
-    Gap,
-}
-pub(super) fn hit(s: &Selection, r: NSRect, p: NSPoint) -> Option<Hit> {
-    let tray = bar(s, r);
-    if inside(tray, p) {
-        return Some(
-            cells(tray)
-                .find(|v| inside(v.2, p))
-                .map_or(Hit::Gap, |v| Hit::Button(v.0)),
-        );
-    }
-    if let Some(a) = palette(s, r).filter(|a| inside(*a, p)) {
-        let index = ((p.x - a.origin.x - 6.) / 29.).floor() as isize;
-        return Some(if (0..6).contains(&index) {
-            Hit::Color(index as usize)
-        } else {
-            Hit::Gap
-        });
-    }
-    None
-}
-
 fn plate(r: NSRect) {
     NSGraphicsContext::saveGraphicsState_class();
     let shadow = NSShadow::new();
@@ -156,7 +432,7 @@ fn plate(r: NSRect) {
     shadow.setShadowBlurRadius(8.);
     shadow.setShadowOffset(NSSize::new(0., -2.));
     shadow.set();
-    pill(r, 9., &color(0.975, 0.978, 0.985, 0.99));
+    pill(r, 9., &color(1., 1., 1., 1.));
     NSGraphicsContext::restoreGraphicsState_class();
     color(0., 0., 0., 0.12).setStroke();
     let edge = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 9., 9.);
@@ -167,6 +443,11 @@ fn plate(r: NSRect) {
 pub(super) fn draw(s: &Selection, r: NSRect) {
     let tray = bar(s, r);
     plate(tray);
+    for x in [12., 17.] {
+        for y in [17., 22., 27.] {
+            dot(tray.origin.x + x, tray.origin.y + y, 2.2, &ink(5, 1.));
+        }
+    }
     let mut tip = None;
     for (tool, name, cell) in cells(tray) {
         if separator(tool) {
@@ -189,68 +470,53 @@ pub(super) fn draw(s: &Selection, r: NSRect) {
             } else {
                 color(0.89, 0.9, 0.93, 1.)
             };
-            pill(cell, 6., &fill);
+            pill(
+                rect(cell.mid().x - 14., cell.mid().y - 14., 28., 28.),
+                6.,
+                &fill,
+            );
         }
         let tint = if disabled {
             color(0.65, 0.67, 0.71, 1.)
         } else if active || hovered && tool == Pin {
             blue()
-        } else if tool == Cancel && hovered {
+        } else if tool == Cancel {
             ink(0, 1.)
+        } else if tool == Copy {
+            ink(2, 1.)
         } else {
             color(0.16, 0.18, 0.21, 1.)
         };
         icon(tool, cell, &tint)
     }
-    let swatches = palette(s, r);
-    if let Some(a) = swatches {
-        plate(a);
-        for i in 0..PALETTE.len() {
-            let chip = rect(a.origin.x + 12. + i as f64 * 29., a.origin.y + 8., 18., 18.);
-            let path = NSBezierPath::bezierPathWithOvalInRect(chip);
-            ink(i, 1.).setFill();
-            path.fill();
-            color(0., 0., 0., 0.18).setStroke();
-            path.setLineWidth(0.7);
-            path.stroke();
-            if i == s.ink() {
-                let ring = NSBezierPath::bezierPathWithOvalInRect(rect(
-                    chip.origin.x - 3.,
-                    chip.origin.y - 3.,
-                    24.,
-                    24.,
-                ));
-                blue().setStroke();
-                ring.setLineWidth(1.6);
-                ring.stroke();
-            }
-        }
+    let menu = submenu(s, r);
+    if let Some(m) = &menu {
+        draw_options(m, s)
     }
     if let Some((name, cell)) = tip {
-        let y = if swatches.is_some_and(|a| a.origin.y > tray.origin.y) {
-            if tray.origin.y >= 39. {
+        let y = if menu.as_ref().is_some_and(|m| !m.below) {
+            if tray.origin.y > 40. {
                 tray.origin.y - 35.
             } else {
-                tray.origin.y + 86.
+                tray.max().y + 60.
             }
-        } else if tray.origin.y + 76. <= s.screen.size.height {
-            tray.origin.y + 46.
-        } else if swatches.is_some() {
-            tray.origin.y - 75.
+        } else if tray.max().y + 36. < s.screen.size.height {
+            tray.max().y + 7.
+        } else if menu.is_some() {
+            tray.origin.y - 89.
         } else {
             tray.origin.y - 35.
         };
-        let box_rect = rect(
-            (cell.origin.x - 50.).clamp(4., s.screen.size.width - 138.),
+        let bx = rect(
+            (cell.mid().x - 58.).clamp(4., s.screen.size.width - 120.),
             y,
-            134.,
+            116.,
             28.,
         );
-        pill(box_rect, 7., &color(0.09, 0.1, 0.13, 0.95));
-        text(name, box_rect, &NSColor::whiteColor())
+        pill(bx, 7., &color(0.09, 0.1, 0.13, 0.96));
+        text(name, bx, &NSColor::whiteColor())
     }
 }
-
 // Original 20 pt line icons. Local icon coordinates run from top to bottom.
 fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
     let (cx, cy) = (cell.origin.x + cell.size.width / 2., cell.origin.y + 16.);
@@ -379,27 +645,35 @@ fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
             line(&[(4., 4.), (16., 16.)]);
             line(&[(16., 4.), (4., 16.)])
         }
-        Float => {
-            outline(1.5, 3., 17., 14.);
-            NSBezierPath::fillRect(box_at(9., 9., 7., 5.5))
+        Spotlight => {
+            outline(2., 2., 16., 16.);
+            stroke(&NSBezierPath::bezierPathWithOvalInRect(box_at(
+                5.5, 5.5, 9., 9.,
+            )));
+            for (x, y) in [(5.9, 10.9), (7., 13.), (9.1, 14.1)] {
+                let hatch = NSBezierPath::bezierPath();
+                hatch.moveToPoint(point(x, y));
+                hatch.lineToPoint(point(y, x));
+                hatch.setLineWidth(0.95);
+                hatch.stroke();
+            }
+        }
+        Watermark => {
+            for (x, y, endx, endy) in [
+                (2., 9., 9., 2.),
+                (2., 16., 16., 2.),
+                (6., 19., 19., 6.),
+                (13., 19., 19., 13.),
+            ] {
+                line(&[(x, y), (endx, endy)])
+            }
         }
         Pin => pushpin(cx, cy, tint),
         Save => {
-            line(&[
-                (2., 2.),
-                (14., 2.),
-                (18., 6.),
-                (18., 18.),
-                (2., 18.),
-                (2., 2.),
-            ]);
-            line(&[(6., 2.), (6., 7.), (13., 7.), (13., 2.)]);
-            outline(6., 11., 8., 7.)
+            line(&[(10., 2.), (10., 13.), (5., 8.), (10., 13.), (15., 8.)]);
+            line(&[(2., 14.), (2., 17.5), (18., 17.5), (18., 14.)]);
         }
-        Copy => {
-            outline(6., 6., 12., 12.);
-            line(&[(3., 14.), (2., 14.), (2., 2.), (14., 2.), (14., 3.)])
-        }
+        Copy => line(&[(2., 10.), (8., 16.), (18., 4.)]),
         Select => {}
     }
 }

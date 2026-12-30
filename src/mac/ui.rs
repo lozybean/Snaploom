@@ -1,4 +1,6 @@
 mod annotation;
+mod live;
+pub(super) use live::LiveUI;
 mod toolbar;
 use super::{Region, STATE, main_thread};
 use annotation::Mark;
@@ -12,6 +14,7 @@ use snaploom::history::History;
 use snaploom::{Image, Result, mosaic::Mosaic};
 use std::cell::{Cell, RefCell};
 pub use toolbar::Tool;
+use toolbar::{OptionItem, Style};
 
 pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
@@ -114,7 +117,7 @@ impl Panel {
     }
 }
 
-// A tipped pushpin, shared by the toolbar and the pin's hover button.
+// Toolbar pushpin.
 fn pushpin(x: f64, y: f64, ink: &NSColor) {
     let path = NSBezierPath::bezierPath();
     let point = |a: f64, b: f64| NSPoint::new(x + 0.8 * a + 0.6 * b, y - 0.6 * a + 0.8 * b);
@@ -147,7 +150,6 @@ struct Selection {
     preview: Retained<NSImage>,
     screen: NSRect,
     area: Region,
-    mode: isize,
     selected: Option<NSRect>,
     tool: Tool,
     drag: Option<Mark>,
@@ -157,8 +159,12 @@ struct Selection {
     notice: Option<&'static str>,
     marks: History<Mark>,
     hover: Option<Tool>,
-    color: usize,
-    highlight: usize,
+    styles: [Style; Tool::Copy as usize + 1],
+    slider: Option<NSRect>,
+    bar_pos: Option<NSPoint>,
+    grip: Option<NSPoint>,
+    stamp_text: String,
+    stamp_field: Option<Retained<NSTextField>>,
     editor: Option<(NSPoint, Retained<NSTextField>)>,
 }
 fn handles(r: NSRect) -> impl Iterator<Item = (i8, i8, NSPoint)> {
@@ -185,11 +191,35 @@ fn handles(r: NSRect) -> impl Iterator<Item = (i8, i8, NSPoint)> {
     })
 }
 impl Selection {
-    fn ink(&self) -> usize {
-        if self.tool == Tool::Highlighter {
-            self.highlight
-        } else {
-            self.color
+    fn style(&self) -> Style {
+        self.styles[self.tool as usize]
+    }
+    fn watermark(&self) -> Option<&Mark> {
+        self.marks
+            .items()
+            .iter()
+            .rev()
+            .find(|m| m.tool == Tool::Watermark)
+    }
+    fn commit_stamp(&mut self) {
+        let style = self.style();
+        let changed = match self.watermark() {
+            Some(m) => m.label != self.stamp_text || m.style != style,
+            None => !self.stamp_text.trim().is_empty(),
+        };
+        if changed {
+            self.marks.push(Mark::stamp(self.stamp_text.clone(), style))
+        }
+        self.tool = Tool::Select;
+    }
+    fn change_setting(&mut self, option: OptionItem) {
+        let style = &mut self.styles[self.tool as usize];
+        match option {
+            OptionItem::Color(i) => style.ink = i,
+            OptionItem::Variant(i, _) => style.variant = i,
+            OptionItem::Size(i) => style.size = i,
+            OptionItem::Brush(b) => style.brush = b,
+            _ => {}
         }
     }
     fn draw(&self, bounds: NSRect) {
@@ -199,17 +229,7 @@ impl Selection {
         let white = NSColor::whiteColor();
         let Some(r) = self.selected else {
             NSBezierPath::fillRect(bounds);
-            let hint = match self.mode {
-                2 => format!(
-                    "框选后向下滚动   ·   {} 保存",
-                    super::hotkey::current()[1].label()
-                ),
-                3 => format!(
-                    "框选 GIF 录制区域   ·   {} 停止并保存",
-                    super::hotkey::current()[2].label()
-                ),
-                _ => "拖动框选   ·   空格选全屏   ·   Esc 取消".into(),
-            };
+            let hint = "拖动框选   ·   空格选全屏   ·   Esc 取消";
             let label = rect(
                 (bounds.size.width - 360.) / 2.,
                 bounds.size.height - 100.,
@@ -217,7 +237,7 @@ impl Selection {
                 40.,
             );
             pill(label, 12., &bg);
-            text(&hint, label, &white);
+            text(hint, label, &white);
             return;
         };
         let (x, y, w, h) = (r.origin.x, r.origin.y, r.size.width, r.size.height);
@@ -232,9 +252,7 @@ impl Selection {
         }
         NSGraphicsContext::saveGraphicsState_class();
         NSBezierPath::bezierPathWithRect(r).addClip();
-        for mark in self.marks.items().iter().chain(self.drag.iter()) {
-            let _ = mark.draw(self, false);
-        }
+        let _ = annotation::draw_all(self, r, false);
         NSGraphicsContext::restoreGraphicsState_class();
         let blue = toolbar::blue();
         blue.setStroke();
@@ -274,15 +292,18 @@ impl Selection {
             if let Some(hit) = toolbar::hit(self, r, p) {
                 match hit {
                     toolbar::Hit::Button(tool) => return Some(tool),
-                    toolbar::Hit::Color(i) => {
-                        if self.tool == Tool::Highlighter {
-                            self.highlight = i
-                        } else {
-                            self.color = i
-                        }
+                    toolbar::Hit::Choice(option) => self.change_setting(option),
+                    toolbar::Hit::Slider(track) => {
+                        self.slider = Some(track);
+                        self.moved(p);
                     }
+                    toolbar::Hit::Grip(grab) => self.grip = Some(grab),
                     toolbar::Hit::Gap => {}
                 }
+                return None;
+            }
+            if self.tool == Tool::Watermark {
+                self.commit_stamp();
                 return None;
             }
             if let Some((x, y, _)) = handles(r).find(|(_, _, a)| (a.x - p.x).hypot(a.y - p.y) <= 6.)
@@ -301,14 +322,15 @@ impl Selection {
                     }
                     Tool::Text => {
                         let left = p.x.min((r.origin.x + r.size.width - 92.).max(r.origin.x));
-                        let bottom = (p.y - 18.).clamp(
+                        let height = self.style().font_size() + 12.;
+                        let bottom = (p.y - height * 0.65).clamp(
                             r.origin.y,
-                            (r.origin.y + r.size.height - 26.).max(r.origin.y),
+                            (r.origin.y + r.size.height - height).max(r.origin.y),
                         );
                         let width = (r.origin.x + r.size.width - left).clamp(92., 380.);
                         let field = NSTextField::textFieldWithString(ns_string!(""), main_thread());
-                        field.setFrame(rect(left, bottom, width, 28.));
-                        field.setFont(Some(&NSFont::boldSystemFontOfSize(19.)));
+                        field.setFrame(rect(left, bottom, width, height));
+                        field.setFont(Some(&annotation::font(self.style())));
                         field.setPlaceholderString(Some(ns_string!("输入文字，回车确认")));
                         unsafe {
                             field.setTarget(Some(canvas));
@@ -320,7 +342,7 @@ impl Selection {
                         }
                         self.editor = Some((NSPoint::new(left, bottom), field));
                     }
-                    _ => self.drag = Some(Mark::new(self.tool, p, self.ink())),
+                    _ => self.drag = Some(Mark::new(self.tool, p, self.style())),
                 }
                 return None;
             }
@@ -328,10 +350,25 @@ impl Selection {
         self.marks = History::default();
         self.selected = None;
         self.tool = Tool::Select;
-        self.drag = Some(Mark::new(Tool::Select, clamp(p, self.area.rect), 0));
+        self.drag = Some(Mark::new(
+            Tool::Select,
+            clamp(p, self.area.rect),
+            self.style(),
+        ));
         None
     }
     fn moved(&mut self, p: NSPoint) {
+        if let Some(track) = self.slider {
+            let value = ((p.x - track.origin.x) * 100. / track.size.width)
+                .round()
+                .clamp(5., 100.);
+            self.styles[self.tool as usize].percent = value as u8;
+            return;
+        }
+        if let Some(grab) = self.grip {
+            self.bar_pos = Some(NSPoint::new(p.x - grab.x, p.y - grab.y));
+            return;
+        }
         if self.erasing {
             if self.selected.is_some_and(|r| inside(r, p)) {
                 self.marks.remove_last_matching(|m| m.hit(p))
@@ -380,6 +417,12 @@ impl Selection {
         }
     }
     fn up(&mut self, p: NSPoint) -> Option<Tool> {
+        if self.slider.is_some() || self.grip.is_some() {
+            self.moved(p);
+            self.slider = None;
+            self.grip = None;
+            return None;
+        }
         if self.erasing {
             self.erasing = false;
             return None;
@@ -391,7 +434,8 @@ impl Selection {
         if mark.tool != Tool::Select {
             let valid = match mark.tool {
                 Tool::Pen | Tool::Highlighter => true,
-                Tool::Mosaic | Tool::Box | Tool::Oval => {
+                Tool::Mosaic if mark.style.brush => true,
+                Tool::Spotlight | Tool::Mosaic | Tool::Box | Tool::Oval => {
                     mark.a.x != mark.b.x && mark.a.y != mark.b.y
                 }
                 _ => mark.a != mark.b,
@@ -406,11 +450,7 @@ impl Selection {
             self.selected = None;
             return None;
         }
-        match self.mode {
-            2 => Some(Tool::Scroll),
-            3 => Some(Tool::Gif),
-            _ => None,
-        }
+        None
     }
     fn apply(&mut self, tool: Tool) {
         self.notice = None;
@@ -421,6 +461,12 @@ impl Selection {
             return;
         }
         let Some(r) = self.selected else { return };
+        if self.tool == Tool::Watermark {
+            self.commit_stamp();
+            if tool == Tool::Watermark {
+                return;
+            }
+        }
         let mut area = self.area;
         area.rect = rect(
             r.origin.x,
@@ -435,10 +481,22 @@ impl Selection {
             r.size.height,
         );
         match tool {
+            Tool::Watermark => {
+                self.stamp_text = self
+                    .watermark()
+                    .map(|m| m.label.clone())
+                    .unwrap_or_default();
+                if let Some(style) = self.watermark().map(|m| m.style) {
+                    self.styles[Tool::Watermark as usize] = style;
+                }
+                self.tool = Tool::Watermark;
+            }
             Tool::Undo => self.marks.undo(),
             Tool::Redo => self.marks.redo(),
             Tool::Scroll | Tool::Gif => {
-                if !self.marks.items().is_empty() {
+                if self.marks.items().iter().any(|m| m.tool != Tool::Watermark)
+                    || self.watermark().is_some_and(|m| !m.label.is_empty())
+                {
                     self.notice = Some("录制实时画面前，请先撤销所有标注");
                     return;
                 }
@@ -448,7 +506,7 @@ impl Selection {
                 }
                 super::record(area, frame, tool == Tool::Gif)
             }
-            Tool::Copy | Tool::Float | Tool::Pin | Tool::Save => {
+            Tool::Copy | Tool::Pin | Tool::Save => {
                 let px = |v: f64| (v * area.scale).round() as usize;
                 let image = self.source.crop(
                     px(area.rect.origin.x),
@@ -477,7 +535,22 @@ define_class!(
     #[name="SnaploomSelectionView"]
     #[ivars=RefCell<Selection>]
     struct Canvas;
+    unsafe impl NSObjectProtocol for Canvas {}
+    unsafe impl NSControlTextEditingDelegate for Canvas {
+        #[unsafe(method(controlTextDidChange:))]
+        fn changed(&self,_:&NSNotification){
+            self.read_stamp();
+        }
+    }
+    unsafe impl NSTextFieldDelegate for Canvas {}
     impl Canvas {
+        #[unsafe(method(acceptStamp:))]
+        fn accept_stamp(&self,_:&NSTextField){
+            self.read_stamp();
+            if self.ivars().try_borrow().is_ok_and(|s|s.tool==Tool::Watermark) {
+                self.respond(Some(Tool::Watermark));
+            }
+        }
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts(&self)->bool{true}
         #[unsafe(method(acceptsFirstMouse:))]
@@ -491,13 +564,21 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn down(&self,e:&NSEvent){
             self.finish_text(true);
+            self.read_stamp();
             let action=self.ivars().borrow_mut().down(e.locationInWindow(),e.clickCount(),self);
             self.respond(action)
         }
         #[unsafe(method(acceptText:))]
         fn accept_text(&self,_:&NSTextField){self.finish_text(true)}
         #[unsafe(method(cancelOperation:))]
-        fn cancel_text(&self,_:*mut AnyObject){self.finish_text(false)}
+        fn cancel_text(&self,_:*mut AnyObject){
+            self.finish_text(false);
+            if self.ivars().try_borrow().is_ok_and(|s|s.tool==Tool::Watermark) {
+                self.ivars().borrow_mut().tool=Tool::Select;
+                self.sync_stamp();
+                self.setNeedsDisplay(true);
+            }
+        }
         #[unsafe(method(mouseMoved:))]
         fn hover(&self,e:&NSEvent){
             let Ok(mut s)=self.ivars().try_borrow_mut() else{return};
@@ -509,6 +590,7 @@ define_class!(
         #[unsafe(method(mouseDragged:))]
         fn moved(&self,e:&NSEvent){
             self.ivars().borrow_mut().moved(e.locationInWindow());
+            self.sync_stamp();
             self.setNeedsDisplay(true)
         }
         #[unsafe(method(mouseUp:))]
@@ -520,18 +602,19 @@ define_class!(
         fn right(&self,_:&NSEvent){self.respond(Some(Tool::Cancel))}
         #[unsafe(method(keyDown:))]
         fn key(&self,e:&NSEvent){
+            let cmd=e.modifierFlags().contains(NSEventModifierFlags::Command);
             let action=match e.keyCode(){
-                53=>Tool::Cancel,36|76|8=>Tool::Copy,1=>Tool::Save,35=>Tool::Float,3=>Tool::Pin,
-                46=>Tool::Mosaic,15=>Tool::Box,31=>Tool::Oval,34=>Tool::Line,0=>Tool::Arrow,
-                11=>Tool::Pen,4=>Tool::Highlighter,17=>Tool::Text,14=>Tool::Erase,
-                6 if e.modifierFlags().contains(NSEventModifierFlags::Shift)=>Tool::Redo,
-                6=>Tool::Undo,5=>Tool::Gif,37=>Tool::Scroll,
+                53=>Tool::Cancel,36|76=>Tool::Copy,
+                8 if cmd=>Tool::Copy,1 if cmd=>Tool::Save,
+                6 if cmd && e.modifierFlags().contains(NSEventModifierFlags::Shift)=>Tool::Redo,
+                6 if cmd=>Tool::Undo,
                 49=>{
-                    let mut s=self.ivars().borrow_mut();
-                    if s.drag.is_some()||s.resizing.is_some()||s.moving.is_some(){return}
-                    s.selected=Some(s.area.rect);
-                    self.setNeedsDisplay(true);
-                    match s.mode {2=>Tool::Scroll,3=>Tool::Gif,_=>return}
+                    {
+                        let mut s=self.ivars().borrow_mut();
+                        if s.drag.is_some()||s.resizing.is_some()||s.moving.is_some(){return}
+                        s.selected=Some(s.area.rect);
+                    }
+                    self.sync_stamp();self.setNeedsDisplay(true);return
                 }
                 _=>return
             };
@@ -540,6 +623,56 @@ define_class!(
     }
 );
 impl Canvas {
+    fn read_stamp(&self) {
+        let Ok(mut s) = self.ivars().try_borrow_mut() else {
+            return;
+        };
+        if let Some(field) = s.stamp_field.as_ref() {
+            let raw = field.stringValue().to_string();
+            s.stamp_text = raw.chars().filter(|c| !c.is_control()).take(16).collect();
+            self.setNeedsDisplay(true);
+        }
+    }
+    fn sync_stamp(&self) {
+        let (frame, field) = {
+            let s = self.ivars().borrow();
+            (toolbar::field_rect(&s), s.stamp_field.clone())
+        };
+        match (frame, field) {
+            (Some(frame), Some(field)) => field.setFrame(frame),
+            (Some(frame), None) => {
+                let text = self.ivars().borrow().stamp_text.clone();
+                let field =
+                    NSTextField::textFieldWithString(&NSString::from_str(&text), main_thread());
+                field.setFrame(frame);
+                field.setFont(Some(&NSFont::systemFontOfSize(13.)));
+                field.setPlaceholderString(Some(ns_string!("水印文字，最多 16 字")));
+                unsafe {
+                    field.setTarget(Some(self));
+                    field.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(self)));
+                    field.setAction(Some(objc2::sel!(acceptStamp:)));
+                }
+                self.ivars().borrow_mut().stamp_field = Some(field.clone());
+                self.addSubview(&field);
+                if let Some(w) = self.window() {
+                    w.makeFirstResponder(Some(&field));
+                }
+            }
+            (None, Some(field)) => {
+                self.ivars().borrow_mut().stamp_field = None;
+                unsafe {
+                    field.setDelegate(None);
+                    field.setTarget(None);
+                    field.setAction(None);
+                }
+                if let Some(w) = self.window() {
+                    w.makeFirstResponder(Some(self));
+                }
+                field.removeFromSuperview();
+            }
+            _ => {}
+        }
+    }
     fn finish_text(&self, commit: bool) {
         let editor = self.ivars().borrow_mut().editor.take();
         let Some((p, field)) = editor else { return };
@@ -550,8 +683,8 @@ impl Canvas {
         field.removeFromSuperview();
         if commit && !value.trim().is_empty() {
             let mut s = self.ivars().borrow_mut();
-            let ink = s.ink();
-            s.marks.push(Mark::label(p, value, ink));
+            let style = s.style();
+            s.marks.push(Mark::label(p, value, style));
         }
         self.setNeedsDisplay(true);
     }
@@ -561,9 +694,10 @@ impl Canvas {
         if let Some(tool) = tool {
             self.ivars().borrow_mut().apply(tool)
         }
+        self.sync_stamp();
     }
 }
-pub fn select(source: Image, area: Region, frame: NSRect, mode: isize) -> Result<Retained<Panel>> {
+pub fn select(source: Image, area: Region, frame: NSRect) -> Result<Retained<Panel>> {
     let preview = bitmap(&source)?;
     let panel = Panel::make(frame, NSPopUpMenuWindowLevel);
     let state = Selection {
@@ -571,7 +705,6 @@ pub fn select(source: Image, area: Region, frame: NSRect, mode: isize) -> Result
         preview,
         screen: frame,
         area,
-        mode,
         selected: None,
         tool: Tool::Select,
         drag: None,
@@ -581,8 +714,12 @@ pub fn select(source: Image, area: Region, frame: NSRect, mode: isize) -> Result
         notice: None,
         marks: History::default(),
         hover: None,
-        color: 0,
-        highlight: 1,
+        styles: Style::defaults(),
+        slider: None,
+        bar_pos: None,
+        grip: None,
+        stamp_text: String::new(),
+        stamp_field: None,
         editor: None,
     };
     let view = Canvas::alloc(main_thread()).set_ivars(RefCell::new(state));
@@ -607,68 +744,33 @@ pub fn select(source: Image, area: Region, frame: NSRect, mode: isize) -> Result
     panel.orderFrontRegardless();
     Ok(panel)
 }
-struct PinState {
-    image: Retained<NSImage>,
-    pinned: Cell<bool>,
-    drag_origin: Cell<Option<NSPoint>>,
-    hover: Cell<bool>,
-}
-
+// All pins float, drag and resize. There is no second pin state to manage.
 define_class!(
     #[unsafe(super=NSView)]
     #[thread_kind=MainThreadOnly]
     #[name="SnaploomPinView"]
-    #[ivars=PinState]
+    #[ivars=(Retained<NSImage>,Cell<Option<NSPoint>>)]
     struct Pin;
     impl Pin {
         #[unsafe(method(drawRect:))]
-        fn draw(&self,_:NSRect){
-            self.ivars().image.drawInRect(self.bounds());
-            if let Some(button)=self.button(){
-                let pinned=self.ivars().pinned.get();
-                let accent=toolbar::blue();
-                let dark=color(0.08,0.10,0.15,0.96);
-                pill(button,13.,if pinned {&accent} else {&dark});
-                let white=NSColor::whiteColor();
-                pushpin(button.origin.x+13.,button.origin.y+13.,&white);
-            }
-        }
+        fn draw(&self,_:NSRect){self.ivars().0.drawInRect(self.bounds())}
         #[unsafe(method(acceptsFirstMouse:))]
         fn first(&self,_:*mut NSEvent)->bool{true}
-        #[unsafe(method(mouseEntered:))]
-        fn entered(&self,_:&NSEvent){self.hover(true)}
-        #[unsafe(method(mouseExited:))]
-        fn exited(&self,_:&NSEvent){self.hover(false)}
         #[unsafe(method(mouseDown:))]
         fn down(&self,e:&NSEvent){
-            self.ivars().drag_origin.set(None);
-            if e.clickCount() >= 2 {
-                self.close_pin();
-                return
-            }
-            let Some(w)=self.window() else{return};
-            if e.modifierFlags().contains(NSEventModifierFlags::Option)
-                || self.button().is_some_and(|b|inside(b,e.locationInWindow())) {
-                let pinned=!self.ivars().pinned.get();
-                self.ivars().pinned.set(pinned);
-                w.setLevel(pin_level(pinned));
-                self.setNeedsDisplay(true);
-            } else {
-                // Keep the grab offset in window points. Only start moving on
-                // a drag, so an ordinary click can still become a double click.
-                self.ivars().drag_origin.set(Some(e.locationInWindow()));
-            }
-            w.orderFrontRegardless();
+            if e.clickCount() >= 2 {self.close_pin();return}
+            self.ivars().1.set(Some(e.locationInWindow()));
+            if let Some(w)=self.window(){w.orderFrontRegardless()}
         }
         #[unsafe(method(mouseDragged:))]
         fn drag(&self,_:&NSEvent){
-            let Some(offset)=self.ivars().drag_origin.get() else{return};
+            let Some(offset)=self.ivars().1.get() else{return};
             let Some(w)=self.window() else{return};
             let mouse=NSEvent::mouseLocation();
             w.setFrameOrigin(NSPoint::new(mouse.x-offset.x,mouse.y-offset.y));
         }
         #[unsafe(method(mouseUp:))]
-        fn up(&self,_:&NSEvent){self.ivars().drag_origin.set(None)}
+        fn up(&self,_:&NSEvent){self.ivars().1.set(None)}
         #[unsafe(method(rightMouseDown:))]
         fn right(&self,_:&NSEvent){self.close_pin()}
         #[unsafe(method(scrollWheel:))]
@@ -679,7 +781,6 @@ define_class!(
                 w.setAlphaValue((w.alphaValue()+dy*0.02).clamp(0.15,1.));
                 return
             }
-            if self.ivars().pinned.get(){return}
             let r=w.frame();
             let factor=(dy*0.018).exp();
             let p=e.locationInWindow();
@@ -690,22 +791,7 @@ define_class!(
     }
 );
 
-fn pin_level(pinned: bool) -> isize {
-    NSFloatingWindowLevel + isize::from(pinned)
-}
-
 impl Pin {
-    fn button(&self) -> Option<NSRect> {
-        let size = self.bounds().size;
-        (self.ivars().hover.get() && size.width >= 36. && size.height >= 36.)
-            .then(|| rect(size.width - 32., size.height - 32., 26., 26.))
-    }
-
-    fn hover(&self, inside: bool) {
-        self.ivars().hover.set(inside);
-        self.setNeedsDisplay(true);
-    }
-
     fn close_pin(&self) {
         if let Some(window) = self.window() {
             window.orderOut(None);
@@ -717,36 +803,17 @@ impl Pin {
     }
 }
 
-pub fn pin(image: Retained<NSImage>, frame: NSRect, pinned: bool) {
-    let window = Panel::make(frame, pin_level(pinned));
+pub fn pin(image: Retained<NSImage>, frame: NSRect) {
+    let window = Panel::make(frame, NSFloatingWindowLevel + 1);
     window.setHasShadow(true);
     window.setMovable(true);
     window.setMovableByWindowBackground(false);
-    let state = PinState {
-        image,
-        pinned: Cell::new(pinned),
-        drag_origin: Cell::new(None),
-        hover: Cell::new(false),
-    };
+    let state = (image, Cell::new(None));
     let view = Pin::alloc(main_thread()).set_ivars(state);
     let view: Retained<Pin> = unsafe {
         msg_send![super(view),initWithFrame:rect(0.,0.,frame.size.width,frame.size.height)]
     };
     window.setContentView(Some(&view));
-    // AppKit retains the area for the lifetime of its owner view.
-    let options = NSTrackingAreaOptions::MouseEnteredAndExited
-        | NSTrackingAreaOptions::InVisibleRect
-        | NSTrackingAreaOptions::ActiveAlways;
-    let tracking = unsafe {
-        NSTrackingArea::initWithRect_options_owner_userInfo(
-            NSTrackingArea::alloc(),
-            view.bounds(),
-            options,
-            Some(&view),
-            None,
-        )
-    };
-    view.addTrackingArea(&tracking);
     window.orderFrontRegardless();
     STATE.with_borrow_mut(|s| s.pins.push(window))
 }
@@ -762,7 +829,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw(&self,_:NSRect){
             let r=self.bounds();
-            let c=if *self.ivars(){color(1.,0.25,0.18,1.)}else{color(0.04,0.87,0.68,1.)};
+            let c=if *self.ivars(){color(1.,0.25,0.18,1.)}else{toolbar::blue()};
             c.setStroke();
             let path=NSBezierPath::bezierPathWithRect(rect(1.,1.,r.size.width-2.,r.size.height-2.));
             path.setLineWidth(2.);

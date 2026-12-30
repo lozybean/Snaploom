@@ -1,5 +1,6 @@
 //! Pixel processing, with no dependency on a particular window system.
 pub mod animation;
+pub mod auto_scroll;
 pub mod history;
 pub mod mosaic;
 pub mod scroll;

@@ -59,12 +59,12 @@ extern "C" fn pressed(_: Ref, event: Ref, _: Ref) -> i32 {
     if result != 0 || id.0 != SIGNATURE {
         return -9874;
     }
-    dispatch2::DispatchQueue::main().exec_async(move || super::action((id.1 & 255) as isize));
+    dispatch2::DispatchQueue::main().exec_async(|| super::action(1));
     0
 }
 
 use objc2_foundation::{NSString, NSUserDefaults};
-use snaploom::shortcut::{ACTIONS, DEFAULTS, Shortcut};
+use snaploom::shortcut::{DEFAULT, Shortcut};
 use std::cell::RefCell;
 
 struct Registration(Ref);
@@ -78,27 +78,25 @@ impl Drop for Registration {
 
 #[derive(Default)]
 struct Registry {
-    handles: [Option<Registration>; 4],
+    handle: Option<Registration>,
     serial: u32,
     ready: bool,
 }
 thread_local! {static REGISTRY:RefCell<Registry>=RefCell::new(Registry::default());}
-fn key(index: usize) -> objc2::rc::Retained<NSString> {
-    NSString::from_str(&format!("globalShortcut{index}"))
+fn key() -> &'static NSString {
+    objc2_foundation::ns_string!("globalShortcut0")
 }
-pub fn current() -> [Shortcut; 4] {
+pub fn current() -> Shortcut {
     let prefs = NSUserDefaults::standardUserDefaults();
-    std::array::from_fn(|i| {
-        Shortcut::from_code(prefs.integerForKey(&key(i)) as u32).unwrap_or(DEFAULTS[i])
-    })
+    Shortcut::from_code(prefs.integerForKey(key()) as u32).unwrap_or(DEFAULT)
 }
 impl Registry {
-    fn register(&mut self, index: usize, shortcut: Shortcut) -> Result<Registration, String> {
+    fn register(&mut self, shortcut: Shortcut) -> Result<Registration, String> {
         if !self.ready {
             return Err("系统快捷键服务不可用".into());
         }
         self.serial = self.serial.wrapping_add(1);
-        let id = (self.serial << 8) | (index as u32 + 1);
+        let id = self.serial;
         let mut handle = std::ptr::null_mut();
         let rc = unsafe {
             RegisterEventHotKey(
@@ -117,7 +115,7 @@ impl Registry {
         }
     }
 }
-pub fn install() -> Vec<String> {
+pub fn install() -> Result<(), String> {
     REGISTRY.with_borrow_mut(|reg| {
         reg.ready = unsafe {
             InstallEventHandler(
@@ -129,53 +127,20 @@ pub fn install() -> Vec<String> {
                 std::ptr::null_mut(),
             ) == 0
         };
-        let mut errors = Vec::new();
-        for (i, binding) in current().into_iter().enumerate() {
-            match reg.register(i, binding) {
-                Ok(h) => reg.handles[i] = Some(h),
-                Err(_) => errors.push(binding.label()),
-            }
-        }
-        errors
+        reg.handle = Some(reg.register(current())?);
+        Ok(())
     })
 }
-pub fn change(index: usize, new: Shortcut) -> Result<(), String> {
-    let previous = current();
-    if let Some(i) = previous.iter().position(|value| *value == new)
-        && i != index
-    {
-        return Err(format!("已用于「{}」，请换一个组合键", ACTIONS[i]));
-    }
+pub fn change(new: Shortcut) -> Result<(), String> {
     REGISTRY.with_borrow_mut(|reg| {
-        if previous[index] == new && reg.handles[index].is_some() {
-            return Ok(());
+        if current() != new || reg.handle.is_none() {
+            // Don't surrender the old key until registration succeeds.
+            reg.handle = Some(reg.register(new)?);
+            NSUserDefaults::standardUserDefaults().setInteger_forKey(new.code() as isize, key());
         }
-        // Keep the existing binding live until the system accepts the new one.
-        let h = reg.register(index, new)?;
-        reg.handles[index] = Some(h);
-        NSUserDefaults::standardUserDefaults().setInteger_forKey(new.code() as isize, &key(index));
         Ok(())
     })
 }
 pub fn reset() -> Result<(), String> {
-    REGISTRY.with_borrow_mut(|reg| {
-        // A default key may currently be bound to a different Snaploom action.
-        reg.handles = Default::default();
-        for (i, binding) in DEFAULTS.into_iter().enumerate() {
-            match reg.register(i, binding) {
-                Ok(h) => reg.handles[i] = Some(h),
-                Err(e) => {
-                    reg.handles = Default::default();
-                    for (i, key) in current().into_iter().enumerate() {
-                        reg.handles[i] = reg.register(i, key).ok();
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        for i in 0..4 {
-            NSUserDefaults::standardUserDefaults().removeObjectForKey(&key(i))
-        }
-        Ok(())
-    })
+    change(DEFAULT)
 }
