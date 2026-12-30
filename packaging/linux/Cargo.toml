@@ -1,0 +1,11 @@
+[package]
+name = "snaploom-volume"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fs-mac = { version = "0.2.10", default-features = false, features = ["hfsplus"] }
+disk-core = { version = "0.3.3", features = ["fs"] }
+udif = "0.7.1"
+anyhow = "1"

@@ -1,8 +1,16 @@
 /target
 /dist
+/packaging/linux/target/
+/.venv/
+*.dmg
+*.app/
+Snaploom-*-Source.zip
 .DS_Store
 
 # Signing credentials are kept outside the checkout.
+.snaploom-signing/
+.env
+.env.*
 *.p12
 *.pfx
 *.key
