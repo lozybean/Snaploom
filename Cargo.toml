@@ -1,0 +1,36 @@
+[package]
+name = "snaploom"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+gif = "0.13"
+png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-app-kit = {version = "0.3", default-features=false, features = [
+ "std", "block2", "objc2-core-foundation", "objc2-core-graphics",
+ "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSView",
+ "NSScreen", "NSRunningApplication", "NSEvent", "NSGraphics", "NSGraphicsContext",
+ "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
+ "NSImage", "NSButton", "NSControl", "NSCell", "NSButtonCell", "NSAlert",
+ "NSPasteboard", "NSWorkspace", "NSCursor", "NSColor", "NSFont", "NSBezierPath",
+ "NSStringDrawing", "NSAttributedString", "NSImageRep", "NSBitmapImageRep"
+]}
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

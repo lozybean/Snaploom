@@ -1,0 +1,18 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0.4" y2="1">
+      <stop stop-color="#264968"/><stop offset="1" stop-color="#0a1325"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="0" y1="0" x2="0.45" y2="1">
+      <stop stop-color="#bbffcd"/><stop offset="1" stop-color="#25dfaf"/>
+    </linearGradient>
+  </defs>
+  <rect x="92" y="105" width="840" height="840" rx="194" fill="#0a2235" opacity=".14"/>
+  <rect x="92" y="92" width="840" height="840" rx="194" fill="url(#tile)"/>
+  <path d="M374 246 H327 Q246 246 246 327 V374 M650 246 H697 Q778 246 778 327 V374
+           M246 650 V697 Q246 778 327 778 H374 M650 778 H697 Q778 778 778 697 V650"
+        fill="none" stroke="#f5fbff" stroke-width="54" stroke-linecap="round"/>
+  <path d="M346 570 L448 459 Q464 441 484 457 L586 547 L674 619 Q692 638 666 638 H365 Q323 638 346 570" fill="#2e91c8"/>
+  <path d="M347 627 L560 421 Q579 401 600 421 L678 499 V602 Q678 638 642 638 H363 Q339 638 347 627" fill="url(#leaf)"/>
+  <circle cx="404" cy="391" r="50" fill="#ffe48e"/>
+</svg>

@@ -1,0 +1,160 @@
+use super::capture::{Live, Region};
+use snaploom::{
+    Result,
+    animation::Animation,
+    scroll::{Scroll, Update},
+};
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    sync::mpsc::{Receiver, TryRecvError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub fn directory() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or("找不到用户主目录")?;
+    let dir = PathBuf::from(home).join("Pictures/Snaploom");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+// Never show a partially written GIF or PNG in Finder.
+struct Pending(PathBuf, PathBuf);
+impl Pending {
+    fn create(ext: &str) -> Result<(Self, BufWriter<File>)> {
+        let dir = directory()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        let stem = format!("Snaploom-{}", now.as_millis());
+        let temp = dir.join(format!(".{stem}.part"));
+        let file = File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        Ok((
+            Self(temp, dir.join(format!("{stem}.{ext}"))),
+            BufWriter::new(file),
+        ))
+    }
+    fn commit(self, mut writer: BufWriter<File>) -> Result<()> {
+        writer.flush().map_err(|e| e.to_string())?;
+        fs::rename(&self.0, &self.1).map_err(|e| e.to_string())
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub fn save(bytes: &[u8]) -> Result<()> {
+    let (file, mut writer) = Pending::create("png")?;
+    writer.write_all(bytes).map_err(|e| e.to_string())?;
+    file.commit(writer)
+}
+
+pub enum Command {
+    Finish,
+    Cancel,
+}
+
+pub fn record(
+    area: Region,
+    gif: bool,
+    rx: Receiver<Command>,
+    report: impl Fn(String),
+) -> Result<String> {
+    let live = Live::start(area, gif)?;
+    let started = Instant::now();
+    let mut first = None;
+    let mut animation = None;
+    let mut scroll = None;
+    let mut seconds = None;
+    let mut warning = false;
+    let mut capped = false;
+    loop {
+        match rx.try_recv() {
+            Ok(Command::Cancel) | Err(TryRecvError::Disconnected) => return Ok("已取消".into()),
+            Ok(Command::Finish) => break,
+            Err(TryRecvError::Empty) => {}
+        }
+        live.check()?;
+        if let Some(t) = first {
+            let elapsed = Instant::now().duration_since(t).as_secs();
+            if gif && seconds != Some(elapsed) {
+                seconds = Some(elapsed);
+                report(format!("⏺ GIF  {elapsed} s"));
+            }
+            if elapsed >= if gif { 60 } else { 300 } {
+                capped = true;
+                break;
+            }
+        } else if started.elapsed() > Duration::from_secs(8) {
+            return Err("没有收到屏幕画面".into());
+        }
+        let Ok((image, at)) = live.frames.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        let start = *first.get_or_insert(at);
+        if gif {
+            if animation.is_none() {
+                let (file, writer) = Pending::create("gif")?;
+                animation = Some((file, Animation::new(image.width, image.height, writer)?));
+            }
+            if let Some((_, gif)) = animation.as_mut() {
+                gif.push(&image, at.duration_since(start))?
+            }
+        } else {
+            let s: &mut Scroll = match scroll.as_mut() {
+                None => {
+                    report(format!("长图  {} px", image.height));
+                    scroll = Some(Scroll::new(image));
+                    continue;
+                }
+                Some(s) => s,
+            };
+            match s.push(image) {
+                Update::Uncertain => {
+                    if !warning {
+                        report("请往回滚动".into());
+                        warning = true;
+                    }
+                }
+                Update::Full => {
+                    capped = true;
+                    break;
+                }
+                Update::Same if !warning => {}
+                _ => {
+                    report(format!("长图  {} px", s.height()));
+                    warning = false
+                }
+            }
+        }
+    }
+    let end = Instant::now();
+    drop(live);
+    report("正在保存".into());
+    if let Some((file, gif)) = animation {
+        file.commit(gif.finish(end.duration_since(first.unwrap()))?)?;
+    } else if let Some(s) = scroll {
+        let (file, mut writer) = Pending::create("png")?;
+        s.png(&mut writer)?;
+        file.commit(writer)?;
+    } else {
+        return Err("还未采集到画面".into());
+    }
+    Ok(if capped {
+        "已达上限并保存"
+    } else if warning {
+        "已保存匹配部分"
+    } else {
+        "已保存"
+    }
+    .into())
+}
