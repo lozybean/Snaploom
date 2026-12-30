@@ -1,0 +1,28 @@
+name: Attach the signed Snaploom 0.1.8 DMG
+on:
+  push:
+    branches:
+      - release/upload-v0.1.8-504199514
+permissions:
+  contents: write
+jobs:
+  upload:
+    if: github.repository == 'lozybean/Snaploom' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the release draft, verify the existing DMG and upload it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=lozybean/Snaploom
+          release=repos/$repo/releases/504199514
+          file=Snaploom-0.1.8-macOS.dmg
+          digest=286a95f27a6788b09ada4cf1f2a8b9c1d3409f7ea21bb71eaf1c47fb4042c937
+          gh api "$release" | jq -e '.draft and .tag_name == "v0.1.8" and (.assets | length == 0)'
+          gh api "repos/$repo/git/blobs/55cfd843031e31cc15b7234bb8e8bf8759e071d0" --jq .content | base64 --decode > "$file"
+          echo "$digest  $file" | sha256sum --check -
+          gh release upload v0.1.8 "$file" --repo "$repo"
+          gh api "$release" | jq -e --arg file "$file" '.draft and (.assets | length == 1) and .assets[0].name == $file and .assets[0].size == 958248 and .assets[0].state == "uploaded"'
