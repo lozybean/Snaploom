@@ -91,7 +91,9 @@ fn configuration(area: Region, gif: bool) -> Retained<SCStreamConfiguration> {
         c.setShowsCursor(gif);
         c.setCapturesAudio(false);
         c.setQueueDepth(3);
-        c.setMinimumFrameInterval(CMTime::new(1, if gif { 10 } else { 5 }));
+        // Only an active scroll needs the shorter interval. Idle samples are
+        // discarded before pixel conversion; the live queue is still one frame.
+        c.setMinimumFrameInterval(CMTime::new(1, if gif { 10 } else { 24 }));
         c
     }
 }

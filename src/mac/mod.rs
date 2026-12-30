@@ -169,9 +169,9 @@ fn export(image: Image, frame: NSRect, kind: ui::Tool) {
     if matches!(kind, ui::Tool::Pin | ui::Tool::Float) {
         match ui::bitmap(&image) {
             Ok(bitmap) => {
-                let locked = kind == ui::Tool::Pin;
-                ui::pin(bitmap, frame, locked);
-                done(Ok(if locked { "已固定" } else { "已贴图" }.into()))
+                let pinned = kind == ui::Tool::Pin;
+                ui::pin(bitmap, frame, pinned);
+                done(Ok(if pinned { "已固定" } else { "已贴图" }.into()))
             }
             Err(e) => done(Err(e)),
         }
@@ -298,7 +298,7 @@ fn action(id: isize) {
         },
         11 => settings::show(),
         10 => message(
-            "拖动蓝色圆点调整选区。悬停图标可查看快捷键。M 打马赛克，T 输入文字，⌘Z 撤销，⇧⌘Z 重做。回车复制，S 保存并复制，Esc 取消。\n\nF 原位固定，P 可移动贴图。点击贴图右上角的大头针或按住 ⌥ 单击切换锁定。滚轮缩放，⌥ 滚轮调整透明度，双击或右键关闭。\n\n长图请避开固定栏，等菜单栏显示高度后缓慢向下滚动。长图或 GIF 再次按截图快捷键即可保存并复制。\n\n可在设置里修改全局快捷键或隐藏菜单栏图标。重新打开应用即可进入设置。",
+            "拖动蓝色圆点调整选区。悬停图标可查看快捷键。M 打马赛克，T 输入文字，⌘Z 撤销，⇧⌘Z 重做。回车复制，S 保存并复制，Esc 取消。\n\nF 固定，P 普通贴图。两种贴图均可拖动，双击或右键关闭。点击右上角大头针或按住 ⌥ 单击切换固定。普通贴图可滚轮缩放，⌥ 滚轮调整透明度。\n\n长图框选后向下滚动，菜单栏会显示已拼接的高度。长图或 GIF 再次按截图快捷键即可保存并复制。\n\n可在设置里修改全局快捷键或隐藏菜单栏图标。重新打开应用即可进入设置。",
         ),
         _ => {}
     }

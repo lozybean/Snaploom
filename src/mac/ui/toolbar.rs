@@ -39,7 +39,7 @@ const BUTTONS: [(Tool, &str); 18] = [
     (Scroll, "滚动长截图  L"),
     (Gif, "录制 GIF  G"),
     (Cancel, "取消  Esc"),
-    (Float, "可移动贴图  P"),
+    (Float, "普通贴图  P"),
     (Pin, "固定到屏幕  F"),
     (Save, "保存并复制  S"),
     (Copy, "复制  ↩"),

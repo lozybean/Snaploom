@@ -67,6 +67,48 @@ pub enum Command {
     Cancel,
 }
 
+// A failed comparison is transient until the stream has had time to
+// catch up. Check on idle timeouts too: a static screen sends no new frame.
+#[derive(Default)]
+struct Progress {
+    gap: Option<Instant>,
+    alerted: bool,
+    last_height: usize,
+    last_report: Option<Instant>,
+}
+
+impl Progress {
+    fn update(&mut self, now: Instant, change: Option<Update>, height: usize) -> Option<String> {
+        match change {
+            Some(Update::Uncertain) => {
+                self.gap.get_or_insert(now);
+            }
+            Some(Update::Added(_) | Update::Same) => {
+                self.gap = None;
+            }
+            _ => {}
+        }
+        if let Some(start) = self.gap {
+            if !self.alerted && now.duration_since(start) >= Duration::from_millis(450) {
+                self.alerted = true;
+                return Some("未接上 · 稍向上滚".into());
+            }
+            return None;
+        }
+        // Don't update the macOS menu bar for every captured frame.
+        let ready = self
+            .last_report
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(125));
+        if self.alerted || (height != self.last_height && ready) {
+            self.alerted = false;
+            self.last_height = height;
+            self.last_report = Some(now);
+            return Some(format!("长图  {height} px"));
+        }
+        None
+    }
+}
+
 pub fn record(
     area: Region,
     gif: bool,
@@ -78,9 +120,9 @@ pub fn record(
     let mut first = None;
     let mut animation = None;
     let mut poster = None;
-    let mut scroll = None;
+    let mut scroll: Option<Scroll> = None;
     let mut seconds = None;
-    let mut warning = false;
+    let mut progress = Progress::default();
     let mut capped = false;
     loop {
         match rx.try_recv() {
@@ -103,6 +145,11 @@ pub fn record(
             return Err("没有收到屏幕画面".into());
         }
         let Ok((image, at)) = live.frames.recv_timeout(Duration::from_millis(100)) else {
+            if let Some(s) = &scroll
+                && let Some(text) = progress.update(Instant::now(), None, s.height())
+            {
+                report(text);
+            }
             continue;
         };
         let start = *first.get_or_insert(at);
@@ -118,30 +165,19 @@ pub fn record(
                 gif.push(&image, at.duration_since(start))?
             }
         } else {
-            let s: &mut Scroll = match scroll.as_mut() {
-                None => {
-                    report(format!("长图  {} px", image.height));
-                    scroll = Some(Scroll::new(image));
-                    continue;
-                }
-                Some(s) => s,
+            let (change, height) = if let Some(s) = &mut scroll {
+                (s.push(image), s.height())
+            } else {
+                let height = image.height;
+                scroll = Some(Scroll::new(image));
+                (Update::Same, height)
             };
-            match s.push(image) {
-                Update::Uncertain => {
-                    if !warning {
-                        report("请往回滚动".into());
-                        warning = true;
-                    }
-                }
-                Update::Full => {
-                    capped = true;
-                    break;
-                }
-                Update::Same if !warning => {}
-                _ => {
-                    report(format!("长图  {} px", s.height()));
-                    warning = false
-                }
+            if change == Update::Full {
+                capped = true;
+                break;
+            }
+            if let Some(text) = progress.update(at, Some(change), height) {
+                report(text);
             }
         }
     }
@@ -157,10 +193,10 @@ pub fn record(
     } else {
         return Err("还未采集到画面".into());
     };
-    let message = if capped {
+    let message = if progress.gap.is_some() {
+        "仅保存已拼接部分"
+    } else if capped {
         "已达上限，已保存"
-    } else if warning {
-        "已保存匹配部分"
     } else {
         "已保存"
     };
@@ -169,4 +205,33 @@ pub fn record(
         poster,
         message,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_retries_quietly_and_warns_only_for_unresolved_gaps() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut progress = Progress::default();
+        assert!(progress.update(at(0), Some(Update::Same), 700).is_some());
+        assert_eq!(progress.update(at(20), Some(Update::Uncertain), 700), None);
+        assert_eq!(progress.update(at(75), Some(Update::Added(50)), 750), None);
+        assert_eq!(
+            progress.update(at(130), None, 750).as_deref(),
+            Some("长图  750 px")
+        );
+        assert!(progress.gap.is_none());
+        assert_eq!(progress.update(at(200), Some(Update::Uncertain), 750), None);
+        assert_eq!(progress.update(at(630), Some(Update::Uncertain), 750), None);
+        assert!(progress.update(at(660), None, 750).is_some());
+        assert_eq!(progress.update(at(800), None, 750), None);
+        assert_eq!(
+            progress.update(at(810), Some(Update::Same), 750).as_deref(),
+            Some("长图  750 px")
+        );
+        assert!(progress.gap.is_none());
+    }
 }

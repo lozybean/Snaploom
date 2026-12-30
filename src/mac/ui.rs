@@ -201,7 +201,7 @@ impl Selection {
             NSBezierPath::fillRect(bounds);
             let hint = match self.mode {
                 2 => format!(
-                    "框选滚动区域，避开固定栏   ·   {} 保存",
+                    "框选后向下滚动   ·   {} 保存",
                     super::hotkey::current()[1].label()
                 ),
                 3 => format!(
@@ -609,7 +609,8 @@ pub fn select(source: Image, area: Region, frame: NSRect, mode: isize) -> Result
 }
 struct PinState {
     image: Retained<NSImage>,
-    locked: Cell<bool>,
+    pinned: Cell<bool>,
+    drag_origin: Cell<Option<NSPoint>>,
     hover: Cell<bool>,
 }
 
@@ -624,10 +625,10 @@ define_class!(
         fn draw(&self,_:NSRect){
             self.ivars().image.drawInRect(self.bounds());
             if let Some(button)=self.button(){
-                let locked=self.ivars().locked.get();
+                let pinned=self.ivars().pinned.get();
                 let accent=toolbar::blue();
                 let dark=color(0.08,0.10,0.15,0.96);
-                pill(button,13.,if locked {&accent} else {&dark});
+                pill(button,13.,if pinned {&accent} else {&dark});
                 let white=NSColor::whiteColor();
                 pushpin(button.origin.x+13.,button.origin.y+13.,&white);
             }
@@ -640,20 +641,34 @@ define_class!(
         fn exited(&self,_:&NSEvent){self.hover(false)}
         #[unsafe(method(mouseDown:))]
         fn down(&self,e:&NSEvent){
+            self.ivars().drag_origin.set(None);
+            if e.clickCount() >= 2 {
+                self.close_pin();
+                return
+            }
             let Some(w)=self.window() else{return};
             if e.modifierFlags().contains(NSEventModifierFlags::Option)
                 || self.button().is_some_and(|b|inside(b,e.locationInWindow())) {
-                let locked=!self.ivars().locked.get();
-                self.ivars().locked.set(locked);
-                w.setMovable(!locked);
-                w.setLevel(pin_level(locked));
-                w.orderFrontRegardless();
+                let pinned=!self.ivars().pinned.get();
+                self.ivars().pinned.set(pinned);
+                w.setLevel(pin_level(pinned));
                 self.setNeedsDisplay(true);
-                return
+            } else {
+                // Keep the grab offset in window points. Only start moving on
+                // a drag, so an ordinary click can still become a double click.
+                self.ivars().drag_origin.set(Some(e.locationInWindow()));
             }
-            if e.clickCount()>1 {self.close_pin()}
-            else if !self.ivars().locked.get(){w.performWindowDragWithEvent(e)}
+            w.orderFrontRegardless();
         }
+        #[unsafe(method(mouseDragged:))]
+        fn drag(&self,_:&NSEvent){
+            let Some(offset)=self.ivars().drag_origin.get() else{return};
+            let Some(w)=self.window() else{return};
+            let mouse=NSEvent::mouseLocation();
+            w.setFrameOrigin(NSPoint::new(mouse.x-offset.x,mouse.y-offset.y));
+        }
+        #[unsafe(method(mouseUp:))]
+        fn up(&self,_:&NSEvent){self.ivars().drag_origin.set(None)}
         #[unsafe(method(rightMouseDown:))]
         fn right(&self,_:&NSEvent){self.close_pin()}
         #[unsafe(method(scrollWheel:))]
@@ -664,7 +679,7 @@ define_class!(
                 w.setAlphaValue((w.alphaValue()+dy*0.02).clamp(0.15,1.));
                 return
             }
-            if self.ivars().locked.get(){return}
+            if self.ivars().pinned.get(){return}
             let r=w.frame();
             let factor=(dy*0.018).exp();
             let p=e.locationInWindow();
@@ -675,8 +690,8 @@ define_class!(
     }
 );
 
-fn pin_level(locked: bool) -> isize {
-    NSFloatingWindowLevel + isize::from(locked)
+fn pin_level(pinned: bool) -> isize {
+    NSFloatingWindowLevel + isize::from(pinned)
 }
 
 impl Pin {
@@ -696,19 +711,21 @@ impl Pin {
             window.orderOut(None);
             STATE.with_borrow_mut(|s| {
                 s.pins
-                    .retain(|pin| pin.windowNumber() != window.windowNumber())
+                    .retain(|pin| !std::ptr::eq(pin as &NSWindow, &*window))
             });
         }
     }
 }
 
-pub fn pin(image: Retained<NSImage>, frame: NSRect, locked: bool) {
-    let window = Panel::make(frame, pin_level(locked));
+pub fn pin(image: Retained<NSImage>, frame: NSRect, pinned: bool) {
+    let window = Panel::make(frame, pin_level(pinned));
     window.setHasShadow(true);
-    window.setMovable(!locked);
+    window.setMovable(true);
+    window.setMovableByWindowBackground(false);
     let state = PinState {
         image,
-        locked: Cell::new(locked),
+        pinned: Cell::new(pinned),
+        drag_origin: Cell::new(None),
         hover: Cell::new(false),
     };
     let view = Pin::alloc(main_thread()).set_ivars(state);
