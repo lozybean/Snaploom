@@ -8,10 +8,10 @@ permissions:
 jobs:
   upload:
     if: github.repository == 'lozybean/Snaploom' && !github.event.deleted
-    runs-on: ubuntu-24.04-arm
+    runs-on: macos-15
     timeout-minutes: 5
     steps:
-      - name: Check the release draft, verify the existing DMG and upload it
+      - name: Verify the DMG and attach it to the existing release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -20,13 +20,20 @@ jobs:
           repo=lozybean/Snaploom
           release=repos/$repo/releases/504199514
           file=Snaploom-0.1.8-macOS.dmg
+          source="https://github.com/$repo/raw/04946b1d281781f13bfead2e9a7b85f54ddf9467/$file"
+          dest="https://github.com/$repo/releases/download/v0.1.8/$file"
           digest=286a95f27a6788b09ada4cf1f2a8b9c1d3409f7ea21bb71eaf1c47fb4042c937
-          if gh api "$release" | jq -e --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded")' >/dev/null; then
-            echo "Installer already attached."
-            exit 0
+          gh api "$release" > release.json
+          jq -e '.tag_name == "v0.1.8" and .id == 504199514 and (.draft | not)' release.json
+          if ! jq -e --arg file "$file" '.assets[] | select(.name == $file)' release.json >/dev/null; then
+            curl -fsSL --retry 3 "$source" -o "$file"
+            echo "$digest  $file" | shasum -a 256 --check -
+            gh release upload v0.1.8 "$file" --repo "$repo"
           fi
-          gh api "$release" | jq -e '.draft and .tag_name == "v0.1.8" and (.assets | length == 0)'
-          gh api "repos/$repo/git/blobs/55cfd843031e31cc15b7234bb8e8bf8759e071d0" --jq .content | base64 --decode > "$file"
-          echo "$digest  $file" | sha256sum --check -
-          gh release upload v0.1.8 "$file" --repo "$repo"
-          gh api "$release" | jq -e --arg file "$file" '.draft and (.assets | length == 1) and .assets[0].name == $file and .assets[0].size == 958248 and .assets[0].state == "uploaded"'
+          curl -fsSL --retry 5 --retry-all-errors "$dest" -o verified.dmg
+          echo "$digest  verified.dmg" | shasum -a 256 --check -
+          gh api "$release" > release.json
+          jq -e --arg file "$file" --arg dest "$dest" '.assets[] | select(.state == "uploaded" and .name == $file and .browser_download_url == $dest and .size == 958248)' release.json
+          if jq -e --arg src "$source" '.body | contains($src)' release.json >/dev/null; then
+            jq --arg src "$source" --arg dest "$dest" '{body:(.body | split($src) | join($dest))}' release.json | gh api -X PATCH "$release" --input - --silent
+          fi
