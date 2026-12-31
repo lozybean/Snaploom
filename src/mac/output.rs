@@ -19,9 +19,21 @@ pub struct Saved {
     pub message: &'static str,
 }
 
-// Never show a partially written GIF or PNG in Finder.
-struct Pending(PathBuf, PathBuf);
+// Never show a partially written recording in Finder.
+pub(super) struct Pending(PathBuf, PathBuf);
 impl Pending {
+    // AVAssetWriter creates the file itself, so give it a fresh path.
+    pub(super) fn movie() -> Result<Self> {
+        let dir = super::output_directory()?;
+        let now = UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?;
+        Ok(Self(
+            dir.join(format!(".Snaploom-{}.part.mp4", now.as_nanos())),
+            dir.join(format!("Snaploom-{}.mp4", now.as_millis())),
+        ))
+    }
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
     fn create(ext: &str) -> Result<(Self, BufWriter<File>)> {
         let dir = super::output_directory()?;
         let now = SystemTime::now()
@@ -42,6 +54,9 @@ impl Pending {
     }
     fn commit(self, mut writer: BufWriter<File>) -> Result<PathBuf> {
         writer.flush().map_err(|e| e.to_string())?;
+        self.publish()
+    }
+    pub(super) fn publish(self) -> Result<PathBuf> {
         fs::rename(&self.0, &self.1).map_err(|e| e.to_string())?;
         Ok(self.1.clone())
     }
@@ -80,12 +95,15 @@ pub fn save(bytes: &[u8]) -> Result<Saved> {
 pub enum Command {
     Finish,
     Cancel,
+    Pause,
+    Resume,
 }
 
 pub enum Report {
     Preview(usize, snaploom::Image),
     Gap,
     Gif(u64),
+    Video { seconds: u64, paused: bool },
     Saving,
 }
 
@@ -154,7 +172,7 @@ pub fn record(
             DisplayChange::Refresh => Report::Preview(s.height(), s.preview(480, 1200)),
         });
     };
-    let live = Live::start(area, gif)?;
+    let (live, frames) = Live::start(area, gif)?;
     let started = Instant::now();
     let mut first = None;
     let mut animation = None;
@@ -167,7 +185,7 @@ pub fn record(
         match rx.try_recv() {
             Ok(Command::Cancel) | Err(TryRecvError::Disconnected) => return Ok(None),
             Ok(Command::Finish) => break,
-            Err(TryRecvError::Empty) => {}
+            Ok(Command::Pause | Command::Resume) | Err(TryRecvError::Empty) => {}
         }
         live.check()?;
         if let Some(t) = first {
@@ -183,7 +201,7 @@ pub fn record(
         } else if started.elapsed() > Duration::from_secs(8) {
             return Err("没有收到屏幕画面".into());
         }
-        let Ok((image, at)) = live.frames.recv_timeout(Duration::from_millis(100)) else {
+        let Ok((image, at)) = frames.recv_timeout(Duration::from_millis(100)) else {
             if let Some(s) = &scroll
                 && let Some(refresh) = progress.update(Instant::now(), None, s.height())
             {

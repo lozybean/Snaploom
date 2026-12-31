@@ -2,7 +2,10 @@
 //! stream. ScreenCaptureKit excludes our process, even for edge-to-edge crops.
 use super::*;
 use crate::mac::scroll_target;
-use crate::mac::{action, output::Report};
+use crate::mac::{
+    action,
+    output::{Command, Report},
+};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2_core_graphics::CGDisplayBounds;
 use snaploom::auto_scroll::{AutoScroll, Step};
@@ -23,7 +26,8 @@ pub(in crate::mac) struct LiveUI {
     preview: Option<(Retained<Panel>, Retained<Thumbnail>)>,
     area: Region,
     side: NSRect,
-    gif: bool,
+    mode: Recording,
+    paused: Cell<Option<bool>>,
     height: Cell<usize>,
     title: RefCell<String>,
     automatic: RefCell<AutoScroll>,
@@ -34,7 +38,7 @@ pub(in crate::mac) struct LiveUI {
     pub(in crate::mac) save_as: Cell<bool>,
 }
 impl LiveUI {
-    pub(in crate::mac) fn new(frame: NSRect, area: Region, gif: bool) -> Rc<Self> {
+    pub(in crate::mac) fn new(frame: NSRect, area: Region, mode: Recording) -> Rc<Self> {
         let screen = NSScreen::screens(main_thread())
             .iter()
             .find(|s| inside(s.frame(), frame.mid()))
@@ -44,7 +48,7 @@ impl LiveUI {
         let right = screen.origin.x + screen.size.width - 8.;
         let bottom = screen.origin.y + 8.;
         let top = screen.origin.y + screen.size.height - 8.;
-        let w = if gif { 320. } else { BAR_W };
+        let w = if mode == Recording::Gif { 320. } else { BAR_W };
         let x = (frame.max().x - w).clamp(left, (right - w).max(left));
         let y = if frame.origin.y - bottom >= BAR_H + 10. {
             frame.origin.y - BAR_H - 10.
@@ -74,7 +78,7 @@ impl LiveUI {
         };
         let ceiling = if y >= frame.max().y { y - 10. } else { top };
         let side = rect(sx, base, width, (ceiling - base).max(30.));
-        let preview = (!gif).then(|| {
+        let preview = (mode == Recording::Scroll).then(|| {
             let window = Panel::make(side, NSStatusWindowLevel);
             window.setIgnoresMouseEvents(true);
             window.setHasShadow(true);
@@ -91,7 +95,8 @@ impl LiveUI {
             preview,
             side,
             area,
-            gif,
+            mode,
+            paused: Cell::new(None),
             height: Cell::new(0),
             title: RefCell::new("准备中…".into()),
             token: Cell::new(0),
@@ -148,6 +153,11 @@ impl LiveUI {
             Report::Gif(elapsed) => {
                 self.title(format!("GIF  {:02}:{:02}", elapsed / 60, elapsed % 60))
             }
+            Report::Video { seconds, paused } => {
+                self.paused.set(Some(paused));
+                let state = if paused { "已暂停" } else { "录屏" };
+                self.title(format!("{state}  {:02}:{:02}", seconds / 60, seconds % 60))
+            }
             Report::Saving => self.stop(),
         }
     }
@@ -175,11 +185,34 @@ impl LiveUI {
         inside(display, point).then_some(point)
     }
     fn toggle(&self) {
+        if matches!(self.mode, Recording::Video(_)) {
+            if let Some(paused) = self.paused.take() {
+                let cmd = if paused {
+                    Command::Resume
+                } else {
+                    Command::Pause
+                };
+                STATE.with_borrow(|s| {
+                    if let Some(tx) = &s.recording {
+                        let _ = tx.send(cmd);
+                    }
+                });
+                self.title(
+                    if paused {
+                        "正在继续…"
+                    } else {
+                        "正在暂停…"
+                    }
+                    .into(),
+                );
+            }
+            return;
+        }
         if self.token.get() != 0 {
             self.pause("已暂停");
             return;
         }
-        if self.gif || self.saving.get() || self.gap.get() {
+        if self.mode != Recording::Scroll || self.saving.get() || self.gap.get() {
             return;
         }
         if !scroll_target::request_access() {
@@ -272,8 +305,25 @@ define_class!(
             let width=self.bounds().size.width;
             let ink=color(0.12,0.15,0.2,1.);
             pill(self.bounds(),9.,&NSColor::whiteColor());
-            text(&ui.title.borrow(),rect(4.,0.,114.,40.),&ink);
-            if !ui.gif {
+            if let Recording::Video(v) = ui.mode {
+                let sound = match (v.system_audio, v.microphone) {
+                    (true,true) => "系统声 + 麦克风",
+                    (true,false) => "系统声音",
+                    (false,true) => "麦克风",
+                    _ => "无声",
+                };
+                let caption = if ui.paused.get() == Some(false) { toolbar::ink(0, 1.) } else { ink.clone() };
+                text(&ui.title.borrow(),rect(5.,19.,134.,20.),&caption);
+                text(sound,rect(5.,1.,134.,18.),&color(0.35,0.38,0.43,1.));
+                let button = rect(142.,5.,77.,30.);
+                pill(button,6.,&color(0.90,0.94,1.,1.));
+                let label = if ui.paused.get() == Some(true) { "继续" } else { "暂停" };
+                let tint = if ui.paused.get().is_none() || ui.saving.get() {toolbar::ink(5,1.)} else { toolbar::blue() };
+                text(label,button,&tint);
+            } else {
+                text(&ui.title.borrow(),rect(4.,0.,114.,40.),&ink);
+            }
+            if ui.mode == Recording::Scroll {
                 let active=ui.token.get()!=0;
                 let blue=toolbar::blue();
                 pill(rect(119.,5.,101.,30.),6.,&color(0.90,0.94,1.,1.));
@@ -296,7 +346,11 @@ define_class!(
                 ui.save_as.set(true);
                 action(5)
             }
-            else if !ui.gif && (119.0..=220.0).contains(&x){ui.toggle()}
+            else if match ui.mode {
+                Recording::Scroll => (119.0..=220.0).contains(&x),
+                Recording::Video(_) => (142.0..=219.0).contains(&x),
+                Recording::Gif => false,
+            } { ui.toggle() }
         }
     }
 );

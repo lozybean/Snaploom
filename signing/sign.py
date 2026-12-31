@@ -73,6 +73,7 @@ def main():
         subprocess.run([
             args.rcodesign, "sign", "--p12-file", key, "--p12-password-file", password,
             "--code-requirements-file", req, "--code-signature-flags", "runtime",
+            "--entitlements-xml-file", SIGNING.parent / "resources/Snaploom.entitlements",
             "--timestamp-url", "none", args.app,
         ], check=True)
     binary = contents / "MacOS/Snaploom"

@@ -57,6 +57,15 @@ pub fn copy_png(bytes: &[u8]) -> Result<String> {
     Ok("已复制".into())
 }
 
+fn movie_item(url: &NSURL) -> Result<Retained<NSPasteboardItem>> {
+    let item = NSPasteboardItem::new();
+    let path = url.absoluteString().ok_or("无法读取视频路径")?;
+    if !item.setString_forType(&path, unsafe { NSPasteboardTypeFileURL }) {
+        return Err("无法复制视频文件".into());
+    }
+    Ok(item)
+}
+
 pub fn after_save(saved: Saved) -> Result<String> {
     let failed = || {
         format!(
@@ -66,6 +75,11 @@ pub fn after_save(saved: Saved) -> Result<String> {
         )
     };
     let url = NSURL::fileURLWithPath(&NSString::from_str(&saved.path.to_string_lossy()));
+    if saved.path.extension().is_some_and(|ext| ext == "mp4") {
+        let movie = movie_item(&url).map_err(|_| failed())?;
+        write(&NSPasteboard::generalPasteboard(), &movie).map_err(|_| failed())?;
+        return Ok("视频已保存并复制".into());
+    }
     // Reuse the committed file. Avoid a second large Vec for scrolls/GIFs.
     let data =
         NSData::dataWithContentsOfURL_options_error(&url, NSDataReadingOptions::MappedIfSafe)
@@ -79,6 +93,26 @@ pub fn after_save(saved: Saved) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn movie_copies_only_the_file_reference() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let url = NSURL::fileURLWithPath(ns_string!("/tmp/Snaploom 录屏.mp4"));
+            let item = movie_item(&url).unwrap();
+            write(&board, &item).unwrap();
+            assert_eq!(
+                board.stringForType(unsafe { NSPasteboardTypeFileURL }),
+                url.absoluteString()
+            );
+            assert!(board.dataForType(unsafe { NSPasteboardTypePNG }).is_none());
+            assert!(
+                board
+                    .dataForType(ns_string!("com.compuserve.gif"))
+                    .is_none()
+            );
+        });
+    }
+
     #[test]
     fn text_roundtrip_and_empty_scan_preserves_clipboard() {
         objc2::rc::autoreleasepool(|_| {

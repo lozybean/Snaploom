@@ -11,6 +11,7 @@ use std::{
 
 #[path = "../src/mac/frame_queue.rs"]
 mod frame_queue;
+#[allow(dead_code)] // Video commands and reports are covered by macOS tests.
 #[path = "../src/mac/output.rs"]
 mod output;
 use output::{Command, Saved};
@@ -33,13 +34,16 @@ mod capture {
     use std::cell::RefCell;
     pub struct Region(pub Vec<Image>, pub mpsc::Sender<Command>, pub bool);
     pub struct Live {
-        pub frames: Frames,
+        _sender: mpsc::Sender<Command>,
     }
     impl Live {
-        pub fn start(area: Region, _: bool) -> Result<Self> {
-            Ok(Self {
-                frames: Frames(RefCell::new(area)),
-            })
+        pub fn start(area: Region, _: bool) -> Result<(Self, Frames)> {
+            Ok((
+                Self {
+                    _sender: area.1.clone(),
+                },
+                Frames(RefCell::new(area)),
+            ))
         }
         pub fn check(&self) -> Result<()> {
             Ok(())
@@ -84,6 +88,7 @@ fn record(frames: Vec<Image>, gif: bool, cancel: bool) -> Option<Saved> {
                 assert!(gif && elapsed <= 60);
             }
             Report::Gap => panic!("unexpected gap"),
+            Report::Video { seconds, paused } => panic!("unexpected video {seconds} {paused}"),
             Report::Saving => assert!(!cancel),
         }
     })
@@ -108,6 +113,20 @@ fn recording_and_clipboard_payloads() {
     };
     let frames = || vec![page.crop(0, 0, 128, 120), page.crop(0, 40, 128, 120)];
     let dir = output_directory().unwrap();
+    let pending = output::Pending::movie().unwrap();
+    fs::write(pending.path(), b"partial movie").unwrap();
+    let path = pending.path().to_owned();
+    drop(pending);
+    assert!(!path.exists());
+    let pending = output::Pending::movie().unwrap();
+    fs::write(pending.path(), b"encoded movie").unwrap();
+    let movie = pending.publish().unwrap();
+    assert_eq!(movie.extension().unwrap(), "mp4");
+    let target = dir.join("录屏 副本.mp4");
+    output::save_copy(&movie, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"encoded movie");
+    fs::remove_file(target).unwrap();
+    fs::remove_file(movie).unwrap();
     let first = png(&frames()[0]);
     let still = output::save(&first).unwrap();
     assert_eq!(fs::read(&still.path).unwrap(), first);

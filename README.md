@@ -2,9 +2,9 @@
 
 # Snaploom
 
-一款用 Rust 编写的 macOS 菜单栏截图工具。按 **⌃⌥A**，单击窗口或拖出选区，就能标注、贴图、提取文字、截长图或录制 GIF。截图和识别都在本机完成。
+一款用 Rust 编写的 macOS 菜单栏截图与录屏工具。按 **⌃⌥A**，单击窗口或拖出选区，就能标注、贴图、提取文字、截长图、录制 GIF 或带声音的 MP4 视频。画面和音频都在本机处理。
 
-**0.1.8** · macOS 14 及以上 · Apple 芯片与 Intel
+**0.2.0** · macOS 14 及以上 · Apple 芯片与 Intel
 
 [使用指南](docs/usage.md) · [构建与签名](docs/building.md) · [性能测试](PERFORMANCE.md) · [第三方许可](THIRD-PARTY.txt)
 
@@ -25,9 +25,10 @@
 | 提取文字 | 点文字扫描图标，用系统 Vision 本地识别。编辑后按 ⌘C 复制选中文字，或按 ⌘↩ 复制全文 |
 | 识别二维码 | 复制识别结果，确认域名后可用默认浏览器打开网页 |
 | 拼接长图 | 点长图按钮，向下滚动并查看侧边预览。自动滚动需要辅助功能权限，手动滚动无需该权限 |
-| 录制 GIF | 点录制按钮。长图和 GIF 点「完成」都会保存并复制，也可以点「另存为…」选择目录 |
+| 录制 GIF | 点带三角形的播放图标，直接录制无声 GIF |
+| 录制视频 | 点 GIF 右侧带红点的摄像机，在二级菜单中设置分辨率、帧率、系统声音、麦克风和鼠标，点「开始录制」。可暂停和继续 |
 
-长图和 GIF 会采集选区内的实时画面。录制前请确认范围内没有敏感内容。部分应用粘贴 GIF 时只显示第一帧，可以直接发送保存的 GIF 文件。
+长图、GIF 和 MP4 采集选区内的实时画面。点「完成」保存并复制，或点「另存为…」选择目录。视频默认最高 1080p、30 fps，开启系统声音和鼠标，关闭麦克风。系统声音可能包含选区外其他应用的声音。部分应用粘贴 GIF 时只显示第一帧，可以直接发送保存的 GIF 文件。
 
 ## 开发与打包
 
@@ -38,7 +39,7 @@ cargo test --locked --lib --test recording --test qr
 cargo build --locked --release --bin snaploom
 ```
 
-发布安装包需要登录钥匙串中的原签名身份。仓库仅保存公开证书指纹。自签名版本未经 Apple 公证，丢失原私钥后无法用同一身份发布更新。
+自 0.2.0 起，发布包固定使用登录钥匙串中的 `Snaploom Local Code Signing` 身份。由旧版或临时测试版切换时可能需要重新授权一次。仓库仅保存公开证书指纹，请单独备份签名身份。自签名版本未经 Apple 公证。
 
 ```sh
 # 按当前 Mac 架构生成 DMG
@@ -56,6 +57,7 @@ bash build.command --universal
 | 目录或文件 | 内容 |
 | --- | --- |
 | [src/mac/](src/mac/) | ScreenCaptureKit 采集、热键、系统权限、登录项、剪贴板与文件输出 |
+| [src/mac/video/](src/mac/video/) · [src/mac/video.rs](src/mac/video.rs) | MP4 写入、麦克风采集、音频混合、时间同步和录屏设置 |
 | [src/mac/ui/](src/mac/ui/) | 框选、标注、工具栏、识别结果和录制控制 |
 | [src/scroll.rs](src/scroll.rs) · [src/auto_scroll.rs](src/auto_scroll.rs) | 滚动匹配、条带拼接、预览采样和自动滚动节奏 |
 | [src/animation.rs](src/animation.rs) · [src/lib.rs](src/lib.rs) | GIF 差异帧编码和共享图像处理 |

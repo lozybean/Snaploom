@@ -3,7 +3,7 @@
 use super::*;
 use crate::mac::{message, output};
 use dispatch2::{DispatchQueue, DispatchTime};
-use objc2_uniform_type_identifiers::{UTTypeGIF, UTTypePNG};
+use objc2_uniform_type_identifiers::{UTTypeGIF, UTTypeMPEG4Movie, UTTypePNG};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -132,6 +132,7 @@ fn destination(source: &Path) -> Option<PathBuf> {
     let kind = match source.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "gif" => unsafe { UTTypeGIF },
         "png" => unsafe { UTTypePNG },
+        "mp4" => unsafe { UTTypeMPEG4Movie },
         _ => return None,
     };
     panel.setAllowedContentTypes(&NSArray::from_slice(&[kind]));

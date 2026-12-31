@@ -7,6 +7,7 @@ mod output;
 mod scroll_target;
 mod settings;
 mod ui;
+mod video;
 mod windows;
 
 use capture::Region;
@@ -91,7 +92,7 @@ fn begin() {
     ui::receipt::hide();
     if !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
         message(
-            "请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中允许 Snaploom 录屏，然后退出并重新打开应用。Snaploom 不采集音频。",
+            "请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中允许 Snaploom 录屏，然后退出并重新打开应用。仅在 MP4 录屏时按所选设置采集声音。",
         );
         return;
     }
@@ -162,10 +163,17 @@ fn export(image: Image, frame: NSRect, kind: ui::Tool) {
     });
 }
 
-fn record(area: Region, frame: NSRect, gif: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recording {
+    Scroll,
+    Gif,
+    Video(video::Options),
+}
+
+fn record(area: Region, frame: NSRect, mode: Recording) {
     dismiss();
-    let panel = ui::indicator(frame, gif);
-    let live = ui::LiveUI::new(frame, area, gif);
+    let panel = ui::indicator(frame, mode != Recording::Scroll);
+    let live = ui::LiveUI::new(frame, area, mode);
     let (tx, rx) = mpsc::channel();
     STATE.with_borrow_mut(|s| {
         s.overlay = Some(panel);
@@ -178,7 +186,7 @@ fn record(area: Region, frame: NSRect, gif: bool) {
         // There is at most one pending frame on either side of the stitcher.
         let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
         let result = autoreleasepool(|_| {
-            output::record(area, gif, rx, |update| {
+            let report = |update| {
                 if latest.lock().unwrap().replace(update).is_some() {
                     return;
                 }
@@ -191,7 +199,11 @@ fn record(area: Region, frame: NSRect, gif: bool) {
                         ui.update(update)
                     }
                 });
-            })
+            };
+            match mode {
+                Recording::Video(options) => video::record(area, options, rx, report),
+                _ => output::record(area, mode == Recording::Gif, rx, report),
+            }
         });
         DispatchQueue::main().exec_async(move || {
             dismiss();
@@ -264,7 +276,7 @@ fn action(id: isize) {
         },
         11 => settings::show(),
         10 => message(
-            "唤起截图后，单击选中蓝框预览的窗口，或直接拖动自由框选。选区内部显示手形时可拖动移动，拖动任意一条边或四角可缩放。点标注工具可展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制，下载按钮保存并复制。Esc 取消。\n\n高亮可突出多个区域。水印输入文字后回车确认。点击保存左边的大头针固定截图。贴图可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n点击文字扫描图标后可编辑识别结果。选中文字按 ⌘C 复制，或点「复制全部」。点旁边的二维码可复制扫码结果或打开网页。\n\n长图支持手动滚动和自动滚动。首次自动滚动需允许辅助功能，仅部分应用提供可操作的滚动条。长图和 GIF 点击「完成」保存并复制，也可以点「另存为…」选择文件名和目录。\n\n设置中可开启登录时自动启动。隐藏菜单栏图标后，重新打开应用即可进入设置。",
+            "唤起截图后，单击选中蓝框预览的窗口，或直接拖动自由框选。选区内部显示手形时可拖动移动，拖动任意一条边或四角可缩放。点标注工具可展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制，下载按钮保存并复制。Esc 取消。\n\n高亮可突出多个区域。水印输入文字后回车确认。点击保存左边的大头针固定截图。贴图可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n点击文字扫描图标后可编辑识别结果。选中文字按 ⌘C 复制，或点「复制全部」。点旁边的二维码可复制扫码结果或打开网页。\n\n长图支持手动滚动和自动滚动。首次自动滚动需允许辅助功能，仅部分应用提供可操作的滚动条。长图和 GIF 点击「完成」保存并复制。\n\n录屏请点 GIF 右侧的摄像机，选分辨率、帧率、系统声音、麦克风和鼠标后点「开始录制」。可暂停和继续。点「完成」保存并复制 MP4 文件，或点「另存为…」选择文件名和目录。系统声音可能包含选区外应用的声音。\n\n设置中可开启登录时自动启动。隐藏菜单栏图标后，重新打开应用即可进入设置。",
         ),
         _ => {}
     }

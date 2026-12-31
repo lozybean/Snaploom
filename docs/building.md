@@ -26,11 +26,15 @@ cargo test --locked --lib --test recording --test qr
 cargo build --locked --release --bin snaploom
 ```
 
-可执行文件在 `target/release/snaploom`。跨平台测试覆盖图像处理、拼接、自动滚动节奏、识别结果处理、GIF 和输出流程。图形会话中的 Mac 还可以运行 `cargo test --locked --bin snaploom`，检查 Vision、窗口选择、光标命中区域、工具栏顺序和剪贴板。性能测试见[性能审查](../PERFORMANCE.md)。
+可执行文件在 `target/release/snaploom`。跨平台测试覆盖图像处理、拼接、自动滚动节奏、识别结果处理、GIF 和输出流程。图形会话中的 Mac 还可以运行 `cargo test --locked --bin snaploom`，检查 Vision、窗口选择、光标命中区域、工具栏顺序、剪贴板和 MP4 导出。视频测试使用合成帧和音频样本，无需真实录屏或麦克风授权。性能测试见[性能审查](../PERFORMANCE.md)。
+
+实机验证麦克风时，从带有 [Info.plist](../resources/Info.plist) 和 [音频输入授权](../resources/Snaploom.entitlements) 的应用包启动。直接运行开发目录中的二进制文件时，请在录屏菜单关闭麦克风。正式打包脚本会为启用强化运行时的应用加入音频输入授权。
 
 ## 保留升级签名
 
-应用标识固定为 `local.snaploom.capture`。仓库中 [signing/](../signing/) 保存了签名与验证程序、证书 SHA-1 标识和 SHA-256 指纹。证书标识用于 macOS 的指定要求，SHA-256 指纹用于核对实际签名人。
+应用标识固定为 `local.snaploom.capture`。从 0.2.0 开始，所有架构和版本都复用 `Snaploom Local Code Signing` 证书及对应私钥。仓库中 [signing/](../signing/) 保存了签名与验证程序、证书 SHA-1 标识和 SHA-256 指纹。证书标识用于 macOS 的指定要求，SHA-256 指纹用于核对实际签名人。常规发版仅更新版本号，保留这两个指纹。
+
+日常在 Mac 上打包直接使用登录钥匙串中的签名身份，无需在磁盘上创建口令文件。请将加密备份放在项目目录外，口令单独保管。
 
 **请在归档开发环境前单独备份签名身份。** 把加密的 `Snaploom-Personal.p12` 保存在受保护的离线位置，把口令另存到密码管理器。两者都不能提交到 Git。Git 备份、证书指纹和安装包都无法恢复签名私钥。仅安装和使用应用无需私钥。
 
@@ -38,7 +42,13 @@ cargo build --locked --release --bin snaploom
 
 ### 在 Mac 上打包
 
-在「钥匙串访问」中把原有签名备份导入登录钥匙串，确认身份包含私钥。以下命令按需选择一组执行。
+换机时，在「钥匙串访问」中把加密的 `Snaploom-Personal.p12` 导入登录钥匙串。确认身份包含私钥，且下列检查能找到仓库固定的证书。只导入公开的 `.cer` 文件无法签名。
+
+```sh
+security find-identity -p codesigning | grep -F "$(cat signing/certificate.sha1)"
+```
+
+在项目目录按需执行以下打包命令。
 
 ```sh
 # 只打包当前架构
@@ -53,7 +63,7 @@ bash build.command --universal
 
 ### 在 Linux 上交叉编译和打包
 
-以下是 0.1.8 双架构安装包的构建流程。使用 x86_64 Linux、Rust 1.91.1（GNU 工具链）、C 编译器、Python 3.10 以上及 venv。所需 Rust 依赖由两份 `Cargo.lock` 固定，制作磁盘映像的 Rust 工具独立编译，不会链接到应用中。
+以下是 0.2.0 双架构安装包的构建流程。使用 x86_64 Linux、Rust 1.91.1（GNU 工具链）、C 编译器、Python 3.10 以上及 venv。所需 Rust 依赖由两份 `Cargo.lock` 固定，制作磁盘映像的 Rust 工具独立编译，不会链接到应用中。
 
 ```sh
 rustup toolchain install 1.91.1 --profile minimal
@@ -76,7 +86,7 @@ bash packaging/linux/package.sh "$HOME/.snaploom-signing"
 该命令包含交叉编译步骤。脚本会合并两个架构，签名应用和 DMG，检查映像及证书，解包比对文件，再在副本上模拟签名升级。检查通过后才写入 `dist/Snaploom-<版本>-macOS.dmg`。可在不提供私钥的情况下复核 Linux 流程生成的映像。
 
 ```sh
-python3 packaging/linux/verify_dmg.py dist/Snaploom-0.1.8-macOS.dmg
+python3 packaging/linux/verify_dmg.py dist/Snaploom-0.2.0-macOS.dmg
 ```
 
 已有单独组装好的应用时，可直接调用以下命令。第一条会签名指定的应用，第二条用临时副本模拟升级并测试缺少密钥、标识错误等情况。

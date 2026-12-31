@@ -1,4 +1,5 @@
 use super::*;
+use crate::mac::video::Resolution;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -18,6 +19,7 @@ pub enum Tool {
     Qr,
     Scroll,
     Gif,
+    Video,
     Undo,
     Redo,
     Pin,
@@ -26,7 +28,7 @@ pub enum Tool {
     Copy,
 }
 use Tool::*;
-const BUTTONS: [(Tool, &str); 21] = [
+const BUTTONS: [(Tool, &str); 22] = [
     (Box, "矩形"),
     (Oval, "椭圆"),
     (Line, "直线"),
@@ -42,6 +44,7 @@ const BUTTONS: [(Tool, &str); 21] = [
     (Qr, "识别二维码"),
     (Scroll, "滚动长截图"),
     (Gif, "录制 GIF"),
+    (Video, "录屏 · MP4"),
     (Undo, "撤销  ⌘Z"),
     (Redo, "重做  ⇧⌘Z"),
     (Pin, "固定到屏幕"),
@@ -170,7 +173,7 @@ fn cells(bar: NSRect) -> impl Iterator<Item = (Tool, &'static str, NSRect)> {
     let mut y = bar.max().y - 38.;
     // Pin, save, cancel and copy keep the same offsets from the right edge
     // across both layouts. Share any extra room among the other actions.
-    let output_step = STEP.min((width - 2. * DIVIDER) / (BUTTONS.len() - TOOLS) as f64);
+    let output_step = STEP * bar.size.width.min(NARROW) / NARROW;
     let mut step = if stacked {
         (width - DIVIDER) / TOOLS as f64
     } else {
@@ -206,6 +209,16 @@ pub(super) enum OptionItem {
     Slider(&'static str),
     Field,
     Divider,
+    Video(VideoItem),
+}
+#[derive(Clone, Copy)]
+pub(super) enum VideoItem {
+    Resolution(Resolution),
+    Fps(i32),
+    SystemAudio,
+    Microphone,
+    Cursor,
+    Start,
 }
 impl OptionItem {
     fn width(self) -> f64 {
@@ -216,6 +229,7 @@ impl OptionItem {
             Self::Slider(_) => 206.,
             Self::Field => 164.,
             Self::Divider => 14.,
+            Self::Video(_) => unreachable!("video controls have a separate layout"),
         }
     }
 }
@@ -227,6 +241,9 @@ struct Submenu {
     items: Vec<(OptionItem, NSRect)>,
 }
 fn submenu(s: &Selection, r: NSRect) -> Option<Submenu> {
+    if s.tool == Tool::Video {
+        return video_menu(bar(s, r), r, s.screen.size, s.bar_pos.is_some());
+    }
     use OptionItem::*;
     let mut options = vec![];
     let mut variants = |names: &[&'static str]| {
@@ -293,6 +310,59 @@ fn submenu(s: &Selection, r: NSRect) -> Option<Submenu> {
         frame,
         // In two rows the lower edge belongs to actions, not annotations.
         anchor: (!below || tray.size.height == SINGLE).then_some(anchor),
+        below,
+        items,
+    })
+}
+
+// Keep the panel attached to the camera, including on the two-row toolbar.
+// The same cells are used for drawing and hit testing.
+fn video_menu(tray: NSRect, crop: NSRect, screen: NSSize, dragged: bool) -> Option<Submenu> {
+    let anchor = cells(tray).find(|v| v.0 == Video)?.2.mid().x;
+    let w = 352_f64.min(screen.width - 12.);
+    let h = 174.;
+    let left = (anchor - w / 2.)
+        .clamp(6., (screen.width - w - 6.).max(6.))
+        .round();
+    let below = tray.origin.y >= h + 16.
+        && (tray.origin.y < crop.origin.y || tray.max().y + h + 16. > screen.height || dragged);
+    let y = if below {
+        tray.origin.y - h - 10.
+    } else {
+        tray.max().y + 10.
+    };
+    let frame = rect(left, y, w, h);
+    let mut items = Vec::new();
+    let mut add = |item, x, y, width| {
+        items.push((
+            OptionItem::Video(item),
+            rect(left + x, frame.origin.y + y, width, 32.),
+        ));
+    };
+    let step = (w - 84.) / 3.;
+    for (i, res) in [Resolution::Hd, Resolution::FullHd, Resolution::Native]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 72. + i as f64 * step;
+        add(VideoItem::Resolution(res), x, 132., step);
+        add(VideoItem::Fps([24, 30, 60][i]), x, 94., step);
+    }
+    let step = (w - 20.) / 3.;
+    for (i, item) in [
+        VideoItem::SystemAudio,
+        VideoItem::Microphone,
+        VideoItem::Cursor,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        add(item, 10. + i as f64 * step, 55., step);
+    }
+    add(VideoItem::Start, w - 122., 10., 110.);
+    Some(Submenu {
+        frame,
+        anchor: (below || tray.size.height == SINGLE).then_some(anchor),
         below,
         items,
     })
@@ -386,6 +456,25 @@ fn draw_options(m: &Submenu, s: &Selection) {
     let dark = color(0.13, 0.15, 0.19, 1.);
     let muted = ink(5, 1.);
     let blue = blue();
+    if s.tool == Tool::Video {
+        let f = m.frame;
+        let (x, y) = (f.origin.x, f.origin.y);
+        text("分辨率", rect(x + 9., y + 132., 56., 32.), &dark);
+        text("帧率", rect(x + 9., y + 94., 56., 32.), &dark);
+        color(0.88, 0.89, 0.92, 1.).setFill();
+        NSBezierPath::fillRect(rect(x + 14., y + 48., f.size.width - 28., 1.));
+        if let Some(crop) = s.selected {
+            let (w, h) = s.video.dimensions(Region {
+                rect: crop,
+                ..s.area
+            });
+            text(
+                &format!("MP4   ·   {w} × {h} px"),
+                rect(x + 8., y + 10., f.size.width - 138., 32.),
+                &dark,
+            );
+        }
+    }
     for &(option, cell) in &m.items {
         let NSPoint { x, y } = cell.mid();
         match option {
@@ -459,6 +548,68 @@ fn draw_options(m: &Submenu, s: &Selection) {
                 );
             }
             Field => {}
+            OptionItem::Video(item) => {
+                let v = s.video;
+                let (label, active) = match item {
+                    VideoItem::Resolution(res) => (
+                        match res {
+                            Resolution::Hd => "720p",
+                            Resolution::FullHd => "1080p",
+                            Resolution::Native => "原始",
+                        },
+                        res == v.resolution,
+                    ),
+                    VideoItem::Fps(fps) => (
+                        match fps {
+                            24 => "24 fps",
+                            60 => "60 fps",
+                            _ => "30 fps",
+                        },
+                        fps == v.fps,
+                    ),
+                    VideoItem::SystemAudio => ("系统声音", v.system_audio),
+                    VideoItem::Microphone => ("麦克风", v.microphone),
+                    VideoItem::Cursor => ("显示鼠标", v.cursor),
+                    VideoItem::Start => {
+                        pill(cell, 7., &color(0.88, 0.18, 0.19, 1.));
+                        dot(x - 35., y, 9., &NSColor::whiteColor());
+                        text(
+                            "开始录制",
+                            rect(x - 24., y - 16., 68., 32.),
+                            &NSColor::whiteColor(),
+                        );
+                        continue;
+                    }
+                };
+                let background = if active {
+                    color(0.89, 0.93, 1., 1.)
+                } else {
+                    color(0.95, 0.96, 0.97, 1.)
+                };
+                pill(
+                    rect(cell.origin.x + 3., y - 15., cell.size.width - 6., 30.),
+                    6.,
+                    &background,
+                );
+                let toggle = matches!(
+                    item,
+                    VideoItem::SystemAudio | VideoItem::Microphone | VideoItem::Cursor
+                );
+                let tint = if active { &blue } else { &dark };
+                if toggle {
+                    let fill = if active { &blue } else { &muted };
+                    pill(rect(x + 17., y - 7., 24., 14.), 7., fill);
+                    dot(
+                        x + if active { 34. } else { 24. },
+                        y,
+                        10.,
+                        &NSColor::whiteColor(),
+                    );
+                    text(label, rect(x - 44., y - 16., 58., 32.), tint);
+                } else {
+                    text(label, cell, tint);
+                }
+            }
         }
     }
 }
@@ -735,6 +886,11 @@ pub(super) fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
             p.closePath();
             p.fill()
         }
+        Video => {
+            outline(1., 4., 12., 12.);
+            line(&[(13., 8.), (19., 4.5), (19., 15.5), (13., 12.)]);
+            dot(cx - 3., cy, 5., &ink(0, 1.));
+        }
         Cancel => {
             line(&[(4., 4.), (16., 16.)]);
             line(&[(16., 4.), (4., 16.)])
@@ -775,6 +931,34 @@ pub(super) fn icon(tool: Tool, cell: NSRect, tint: &NSColor) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_panel_fits_above_and_below_both_layouts() {
+        let screen = NSSize::new(1090., 720.);
+        let crop = rect(50., 220., 960., 280.);
+        for (w, h) in [(NARROW, DOUBLE), (WIDE, SINGLE)] {
+            for (x, y) in [(6., 6.), (screen.width - w - 6., screen.height - h - 6.)] {
+                let tray = rect(x, y, w, h);
+                let controls: Vec<_> = cells(tray).map(|item| item.0).collect();
+                assert!(controls.windows(2).any(|pair| pair == [Gif, Video]));
+                let menu = video_menu(tray, crop, screen, true).unwrap();
+                assert!(menu.frame.origin.x >= 6. && menu.frame.max().x <= screen.width - 6.);
+                assert!(menu.frame.origin.y >= 6. && menu.frame.max().y <= screen.height - 6.);
+                assert!(menu.frame.max().y < y || menu.frame.origin.y > tray.max().y);
+                assert_eq!(menu.items.len(), 10);
+                for (_, cell) in &menu.items {
+                    assert!(inside(menu.frame, cell.mid()));
+                    assert_eq!(
+                        menu.items
+                            .iter()
+                            .filter(|(_, r)| inside(*r, cell.mid()))
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn output_buttons_stay_in_the_same_place_from_the_bottom_right() {

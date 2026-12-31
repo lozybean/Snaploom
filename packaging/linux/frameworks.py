@@ -34,6 +34,9 @@ groups = {
     "CoreGraphics": ("_CG", "_kCG"),
     "CoreMedia": ("_CM",),
     "CoreVideo": ("_CV",),
+    "AVFoundation": ("_AVMedia", "_AVFileType", "_AVVideo", "_OBJC_CLASS_$_AV"),
+    "AVFAudio": ("_AVFormatIDKey", "_AVSampleRateKey", "_AVNumberOfChannelsKey",
+                 "_AVEncoderBitRateKey", "_AVLinearPCM"),
     "libobjc": ("_objc", "_object_", "_class_", "_ivar_", "_sel_"),
     "AppKit": ("_NS",),
     "Carbon": (

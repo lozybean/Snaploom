@@ -1,6 +1,6 @@
 [package]
 name = "snaploom"
-version = "0.1.8"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -20,6 +20,14 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-avf-audio = {version = "0.3", default-features = false, features = ["std", "AVAudioSettings"]}
+objc2-av-foundation = {version = "0.3", default-features = false, features = [
+ "std", "block2", "dispatch2", "objc2-core-media", "objc2-core-video",
+ "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings",
+ "AVCaptureDevice", "AVCaptureInput", "AVCaptureSession", "AVCaptureAudioDataOutput",
+ "AVCaptureOutputBase"
+]}
 objc2-screen-capture-kit = "0.3"
 objc2-uniform-type-identifiers = "0.3"
 objc2-service-management = { version = "0.3", default-features = false, features = [
@@ -39,9 +47,19 @@ objc2-app-kit = {version = "0.3", default-features=false, features = [
  "NSStringDrawing", "NSAttributedString", "NSImageRep", "NSBitmapImageRep"
 ]}
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-av-foundation = {version = "0.3", default-features = false, features = [
+ "AVAsset", "AVAssetTrack", "AVAssetReader", "AVAssetReaderOutput"
+]}
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Preserve host proc-macro dylibs for rustc on macOS. The shipped executable
+# still uses the release profile's symbol stripping.
+[profile.release.build-override]
+strip = false

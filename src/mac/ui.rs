@@ -7,7 +7,7 @@ mod recognize;
 mod resize;
 pub(super) use live::LiveUI;
 mod toolbar;
-use super::{Region, STATE, main_thread, windows::Picker};
+use super::{Recording, Region, STATE, main_thread, video, windows::Picker};
 use annotation::Mark;
 use objc2::{
     AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained,
@@ -20,7 +20,7 @@ use snaploom::{Image, Result, mosaic::Mosaic};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 pub use toolbar::Tool;
-use toolbar::{OptionItem, Style};
+use toolbar::{OptionItem, Style, VideoItem};
 
 pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
@@ -210,6 +210,7 @@ struct Selection {
     marks: History<Mark>,
     hover: Option<Tool>,
     styles: [Style; Tool::Copy as usize + 1],
+    video: video::Options,
     slider: Option<NSRect>,
     bar_pos: Option<NSPoint>,
     grip: Option<NSPoint>,
@@ -246,6 +247,18 @@ impl Selection {
             OptionItem::Variant(i, _) => style.variant = i,
             OptionItem::Size(i) => style.size = i,
             OptionItem::Brush(b) => style.brush = b,
+            OptionItem::Video(item) => match item {
+                VideoItem::Resolution(res) => self.video.resolution = res,
+                VideoItem::Fps(fps) => self.video.fps = fps,
+                VideoItem::SystemAudio => self.video.system_audio ^= true,
+                VideoItem::Microphone => self.video.microphone ^= true,
+                VideoItem::Cursor => self.video.cursor ^= true,
+                VideoItem::Start => {
+                    if let Some(r) = self.selected {
+                        self.record(r, Recording::Video(self.video));
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -375,7 +388,7 @@ impl Selection {
                 let p = clamp(p, r);
                 match self.tool {
                     Tool::Select if count == 2 => return Some(Tool::Copy),
-                    Tool::Select => {
+                    Tool::Select | Tool::Video => {
                         self.moving = Some((p, r));
                         NSCursor::closedHandCursor().set();
                     }
@@ -512,6 +525,39 @@ impl Selection {
         }
         None
     }
+    fn region(&self, r: NSRect) -> (Region, NSRect) {
+        let mut area = self.area;
+        area.rect = rect(
+            r.origin.x,
+            self.screen.size.height - r.origin.y - r.size.height,
+            r.size.width,
+            r.size.height,
+        );
+        let frame = rect(
+            self.screen.origin.x + r.origin.x,
+            self.screen.origin.y + r.origin.y,
+            r.size.width,
+            r.size.height,
+        );
+        (area, frame)
+    }
+    fn record(&mut self, r: NSRect, mode: Recording) {
+        if self.marks.items().iter().any(|m| m.tool != Tool::Watermark)
+            || self.watermark().is_some_and(|m| !m.label.is_empty())
+        {
+            self.notice = Some("录制实时画面前，请先撤销所有标注");
+            return;
+        }
+        if r.size.width < 32. || r.size.height < 48. {
+            self.notice = Some("录制区域太小，请重新框选");
+            return;
+        }
+        if let Recording::Video(options) = mode {
+            options.save();
+        }
+        let (area, frame) = self.region(r);
+        super::record(area, frame, mode)
+    }
     fn apply(&mut self, tool: Tool) {
         if self.scanning.is_some() && tool != Tool::Cancel {
             return;
@@ -533,19 +579,6 @@ impl Selection {
                 return;
             }
         }
-        let mut area = self.area;
-        area.rect = rect(
-            r.origin.x,
-            self.screen.size.height - r.origin.y - r.size.height,
-            r.size.width,
-            r.size.height,
-        );
-        let frame = rect(
-            self.screen.origin.x + r.origin.x,
-            self.screen.origin.y + r.origin.y,
-            r.size.width,
-            r.size.height,
-        );
         match tool {
             Tool::Watermark => {
                 self.stamp_text = self
@@ -559,20 +592,10 @@ impl Selection {
             }
             Tool::Undo => self.marks.undo(),
             Tool::Redo => self.marks.redo(),
-            Tool::Scroll | Tool::Gif => {
-                if self.marks.items().iter().any(|m| m.tool != Tool::Watermark)
-                    || self.watermark().is_some_and(|m| !m.label.is_empty())
-                {
-                    self.notice = Some("录制实时画面前，请先撤销所有标注");
-                    return;
-                }
-                if r.size.width < 32. || r.size.height < 48. {
-                    self.notice = Some("录制区域太小，请重新框选");
-                    return;
-                }
-                super::record(area, frame, tool == Tool::Gif)
-            }
+            Tool::Scroll => self.record(r, Recording::Scroll),
+            Tool::Gif => self.record(r, Recording::Gif),
             Tool::Copy | Tool::Pin | Tool::Save | Tool::Ocr | Tool::Qr => {
+                let (area, frame) = self.region(r);
                 let px = |v: f64| (v * area.scale).round() as usize;
                 let region = [
                     px(area.rect.origin.x),
@@ -640,6 +663,8 @@ define_class!(
         }
         #[unsafe(method(mouseDown:))]
         fn down(&self,e:&NSEvent){
+            // Starting a movie from the submenu dismisses the selection.
+            let _window = self.window();
             self.finish_text(true);
             self.read_stamp();
             let action=self.ivars().borrow_mut().down(e.locationInWindow(),e.clickCount(),self);
@@ -732,7 +757,7 @@ impl Canvas {
             NSCursor::arrowCursor().set();
         } else if let Some(handle) = resize::hit(r, p) {
             resize::set_cursor(handle);
-        } else if s.tool == Tool::Select && inside(r, p) {
+        } else if matches!(s.tool, Tool::Select | Tool::Video) && inside(r, p) {
             NSCursor::openHandCursor().set();
         } else {
             NSCursor::crosshairCursor().set();
@@ -846,6 +871,7 @@ pub fn select(
         marks: History::default(),
         hover: None,
         styles: Style::defaults(),
+        video: video::Options::load(),
         slider: None,
         bar_pos: None,
         grip: None,
@@ -970,14 +996,14 @@ define_class!(
         }
     }
 );
-pub fn indicator(frame: NSRect, gif: bool) -> Retained<Panel> {
+pub fn indicator(frame: NSRect, recording: bool) -> Retained<Panel> {
     let (w, h) = (frame.size.width + 4., frame.size.height + 4.);
     let panel = Panel::make(
         rect(frame.origin.x - 2., frame.origin.y - 2., w, h),
         NSStatusWindowLevel,
     );
     panel.setIgnoresMouseEvents(true);
-    let view = Border::alloc(main_thread()).set_ivars(gif);
+    let view = Border::alloc(main_thread()).set_ivars(recording);
     let view: Retained<Border> = unsafe { msg_send![super(view),initWithFrame:rect(0.,0.,w,h)] };
     panel.setContentView(Some(&view));
     panel.orderFrontRegardless();

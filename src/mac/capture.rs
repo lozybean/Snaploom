@@ -1,6 +1,6 @@
-//! ScreenCaptureKit stays off the UI thread. Screen frames cross the boundary
-//! as owned RGB buffers. Slow consumers cannot build up an unbounded queue.
-use super::{frame_queue, windows};
+//! ScreenCaptureKit stays off the UI thread. Only GIFs and scrolls need RGB
+//! copies. Video forwards retained sample buffers to a bounded writer queue.
+use super::{frame_queue, video, windows};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::{
@@ -79,21 +79,47 @@ fn configuration(area: Region, gif: bool) -> Retained<SCStreamConfiguration> {
     } else {
         area.scale
     };
+    let width = (size.width * factor).round().max(1.) as usize;
+    let height = (size.height * factor).round().max(1.) as usize;
+    let config = screen_config(area, (width, height), if gif { 10 } else { 24 }, gif);
+    unsafe {
+        config.setCapturesAudio(false);
+        config.setQueueDepth(3);
+    }
+    config
+}
+
+fn screen_config(
+    area: Region,
+    (w, h): (usize, usize),
+    fps: i32,
+    cursor: bool,
+) -> Retained<SCStreamConfiguration> {
     unsafe {
         let c = SCStreamConfiguration::new();
         c.setSourceRect(area.rect);
-        c.setWidth((size.width * factor).round().max(1.) as usize);
-        c.setHeight((size.height * factor).round().max(1.) as usize);
+        c.setWidth(w);
+        c.setHeight(h);
         c.setPixelFormat(kCVPixelFormatType_32BGRA);
         c.setColorSpaceName(kCGColorSpaceSRGB);
-        c.setShowsCursor(gif);
-        c.setCapturesAudio(false);
-        c.setQueueDepth(3);
-        // Only an active scroll needs the shorter interval. Idle samples are
-        // discarded before pixel conversion; the live queue is still one frame.
-        c.setMinimumFrameInterval(CMTime::new(1, if gif { 10 } else { 24 }));
+        c.setShowsCursor(cursor);
+        c.setMinimumFrameInterval(CMTime::new(1, fps));
         c
     }
+}
+
+fn movie_config(area: Region, options: video::Options) -> Retained<SCStreamConfiguration> {
+    let config = screen_config(area, options.dimensions(area), options.fps, options.cursor);
+    unsafe {
+        config.setQueueDepth(5);
+        config.setCapturesAudio(options.system_audio);
+        if options.system_audio {
+            config.setExcludesCurrentProcessAudio(true);
+            config.setSampleRate(video::RATE as isize);
+            config.setChannelCount(2);
+        }
+    }
+    config
 }
 
 fn description(error: *mut NSError) -> String {
@@ -193,8 +219,13 @@ pub fn still(area: Region) -> Result<(Image, windows::Picker)> {
     Ok((image, picker))
 }
 
+enum Sink {
+    Images(frame_queue::Producer),
+    Movie(mpsc::SyncSender<video::Sample>),
+}
+
 struct OutputState {
-    tx: frame_queue::Producer,
+    sink: Sink,
     error: Arc<Mutex<Option<String>>>,
 }
 
@@ -210,13 +241,25 @@ define_class!(
             &self,
             _stream: &SCStream,
             sample: &CMSampleBuffer,
-            _kind: SCStreamOutputType,
+            kind: SCStreamOutputType,
         ) {
-            if !usable(sample) {
+            if kind == SCStreamOutputType::Screen && !usable(sample) {
                 return;
             }
-            if let Err(e) = self.ivars().tx.offer(|| pixels(sample)) {
-                *self.ivars().error.lock().unwrap() = Some(e);
+            match &self.ivars().sink {
+                Sink::Images(tx) => {
+                    if let Err(e) = tx.offer(|| pixels(sample)) {
+                        *self.ivars().error.lock().unwrap() = Some(e);
+                    }
+                }
+                Sink::Movie(tx) => {
+                    let track = match kind {
+                        SCStreamOutputType::Screen => video::Track::Screen,
+                        SCStreamOutputType::Audio => video::Track::System,
+                        _ => return,
+                    };
+                    video::Sample::offer(tx, track, sample);
+                }
             }
         }
     }
@@ -232,17 +275,29 @@ pub struct Live {
     stream: Retained<SCStream>,
     _output: Retained<Output>,
     error: Arc<Mutex<Option<String>>>,
-    pub frames: frame_queue::Frames,
 }
 
 impl Live {
-    pub fn start(area: Region, gif: bool) -> Result<Self> {
-        let filter = filter(area.display, true)?;
+    pub fn start(area: Region, gif: bool) -> Result<(Self, frame_queue::Frames)> {
         let config = configuration(area, gif);
         let (tx, frames) = frame_queue::channel();
+        Ok((Self::stream(area, &config, Sink::Images(tx))?, frames))
+    }
+
+    pub fn movie(
+        area: Region,
+        options: video::Options,
+        tx: mpsc::SyncSender<video::Sample>,
+    ) -> Result<Self> {
+        let config = movie_config(area, options);
+        Self::stream(area, &config, Sink::Movie(tx))
+    }
+
+    fn stream(area: Region, config: &SCStreamConfiguration, sink: Sink) -> Result<Self> {
+        let filter = filter(area.display, true)?;
         let error = Arc::new(Mutex::new(None));
         let output = Output::alloc().set_ivars(OutputState {
-            tx,
+            sink,
             error: error.clone(),
         });
         // The stream retains the serial sample queue, and Live keeps its
@@ -252,17 +307,23 @@ impl Live {
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter.0,
-                &config,
+                config,
                 Some(ProtocolObject::from_ref(&*output)),
             );
             let queue = DispatchQueue::new("local.snaploom.samples", None);
-            stream
-                .addStreamOutput_type_sampleHandlerQueue_error(
-                    ProtocolObject::from_ref(&*output),
-                    SCStreamOutputType::Screen,
-                    Some(&queue),
-                )
-                .map_err(|e| e.localizedDescription().to_string())?;
+            let add = |kind| {
+                stream
+                    .addStreamOutput_type_sampleHandlerQueue_error(
+                        ProtocolObject::from_ref(&*output),
+                        kind,
+                        Some(&queue),
+                    )
+                    .map_err(|e| e.localizedDescription().to_string())
+            };
+            add(SCStreamOutputType::Screen)?;
+            if config.capturesAudio() {
+                add(SCStreamOutputType::Audio)?;
+            }
             let errors = error.clone();
             let done = RcBlock::new(move |e: *mut NSError| {
                 if !e.is_null() {
@@ -274,7 +335,6 @@ impl Live {
                 stream,
                 _output: output,
                 error,
-                frames,
             })
         }
     }
@@ -289,5 +349,42 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         unsafe { self.stream.stopCaptureWithCompletionHandler(None) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gif_and_movie_configs_do_not_share_audio_frame_or_size_limits() {
+        let area = Region {
+            display: 1,
+            scale: 2.,
+            rect: super::super::ui::rect(20., 40., 1600., 900.),
+        };
+        let mut options = video::Options {
+            resolution: video::Resolution::FullHd,
+            fps: 60,
+            system_audio: true,
+            microphone: false,
+            cursor: false,
+        };
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let video = movie_config(area, options);
+            assert_eq!(video.sourceRect(), area.rect);
+            assert_eq!((video.width(), video.height()), (1920, 1080));
+            assert_eq!(video.minimumFrameInterval(), CMTime::new(1, 60));
+            assert!(video.capturesAudio() && video.excludesCurrentProcessAudio());
+            assert_eq!((video.sampleRate(), video.channelCount()), (48000, 2));
+            assert!(!video.showsCursor());
+            options.system_audio = false;
+            options.microphone = true;
+            assert!(!movie_config(area, options).capturesAudio());
+            let gif = configuration(area, true);
+            assert_eq!(gif.minimumFrameInterval(), CMTime::new(1, 10));
+            assert_eq!((gif.width(), gif.height()), (1280, 720));
+            assert!(gif.showsCursor());
+            assert!(!gif.capturesAudio());
+        });
     }
 }
