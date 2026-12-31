@@ -48,7 +48,7 @@ const BUTTONS: [(Tool, &str); 22] = [
     (Undo, "撤销  ⌘Z"),
     (Redo, "重做  ⇧⌘Z"),
     (Pin, "固定到屏幕"),
-    (Save, "保存并复制"),
+    (Save, "另存为…  ⌘S"),
     (Cancel, "取消  Esc"),
     (Copy, "复制  ↩"),
 ];

@@ -1,5 +1,4 @@
-//! Short-lived, non-activating result of a completed recording. Only retain
-//! the path and a label, never the scroll preview or full-size image.
+//! Shared save panel and short-lived, non-activating result notices.
 use super::*;
 use crate::mac::{message, output};
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -7,7 +6,7 @@ use objc2_uniform_type_identifiers::{UTTypeGIF, UTTypeMPEG4Movie, UTTypePNG};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 const WIDTH: f64 = 410.;
@@ -52,13 +51,14 @@ fn show_for(panel: Retained<Panel>, duration: Duration) {
     });
 }
 
-pub(super) fn copied_text(screen: NSRect) {
+pub(in crate::mac) fn notice(screen: NSRect, label: &'static str) {
     let frame = rect(screen.mid().x - 88., screen.origin.y + 96., 176., 38.);
     let panel = Panel::make(frame, NSPopUpMenuWindowLevel);
     panel.setIgnoresMouseEvents(true);
     panel.setHasShadow(true);
+    let view = TextNotice::alloc(main_thread()).set_ivars(label);
     let view: Retained<TextNotice> =
-        unsafe { msg_send![TextNotice::alloc(main_thread()),initWithFrame:rect(0.,0.,176.,38.)] };
+        unsafe { msg_send![super(view),initWithFrame:rect(0.,0.,176.,38.)] };
     panel.setContentView(Some(&view));
     show_for(panel, Duration::from_millis(1300));
 }
@@ -67,13 +67,14 @@ define_class!(
     #[unsafe(super=NSView)]
     #[thread_kind=MainThreadOnly]
     #[name="SnaploomTextNotice"]
+    #[ivars=&'static str]
     struct TextNotice;
     impl TextNotice {
         #[unsafe(method(drawRect:))]
         fn draw(&self,_:NSRect){
             pill(self.bounds(),9., &color(0.1,0.12,0.17,0.95));
             toolbar::icon(Tool::Copy,rect(6.,3.,30.,32.),&color(0.31,0.90,0.57,1.));
-            text("文字已复制到剪贴板",rect(33.,0.,134.,38.),&NSColor::whiteColor());
+            text(self.ivars(),rect(33.,0.,134.,38.),&NSColor::whiteColor());
         }
     }
 );
@@ -125,11 +126,21 @@ impl Receipt {
     }
 }
 
-fn destination(source: &Path) -> Option<PathBuf> {
+pub(in crate::mac) fn screenshot_destination() -> Option<PathBuf> {
+    let stamp = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis();
+    destination(Path::new(&format!("Snaploom-{stamp}.png")))
+}
+
+fn destination(suggested: &Path) -> Option<PathBuf> {
     let mtm = main_thread();
     NSApplication::sharedApplication(mtm).activate();
     let panel = NSSavePanel::savePanel(mtm);
-    let kind = match source.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+    let kind = match suggested
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "gif" => unsafe { UTTypeGIF },
         "png" => unsafe { UTTypePNG },
         "mp4" => unsafe { UTTypeMPEG4Movie },
@@ -139,7 +150,9 @@ fn destination(source: &Path) -> Option<PathBuf> {
     panel.setAllowsOtherFileTypes(false);
     panel.setCanCreateDirectories(true);
     panel.setExtensionHidden(false);
-    panel.setNameFieldStringValue(&NSString::from_str(&source.file_name()?.to_string_lossy()));
+    panel.setNameFieldStringValue(&NSString::from_str(
+        &suggested.file_name()?.to_string_lossy(),
+    ));
     let downloads = NSFileManager::defaultManager()
         .URLsForDirectory_inDomains(
             NSSearchPathDirectory::DownloadsDirectory,

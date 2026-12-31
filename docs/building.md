@@ -63,7 +63,7 @@ bash build.command --universal
 
 ### 在 Linux 上交叉编译和打包
 
-以下是 0.2.0 双架构安装包的构建流程。使用 x86_64 Linux、Rust 1.91.1（GNU 工具链）、C 编译器、Python 3.10 以上及 venv。所需 Rust 依赖由两份 `Cargo.lock` 固定，制作磁盘映像的 Rust 工具独立编译，不会链接到应用中。
+以下是 0.2.1 双架构安装包的构建流程。使用 x86_64 Linux、Rust 1.91.1（GNU 工具链）、C 编译器、Python 3.10 以上及 venv。所需 Rust 依赖由两份 `Cargo.lock` 固定，制作磁盘映像的 Rust 工具独立编译，不会链接到应用中。
 
 ```sh
 rustup toolchain install 1.91.1 --profile minimal
@@ -86,7 +86,7 @@ bash packaging/linux/package.sh "$HOME/.snaploom-signing"
 该命令包含交叉编译步骤。脚本会合并两个架构，签名应用和 DMG，检查映像及证书，解包比对文件，再在副本上模拟签名升级。检查通过后才写入 `dist/Snaploom-<版本>-macOS.dmg`。可在不提供私钥的情况下复核 Linux 流程生成的映像。
 
 ```sh
-python3 packaging/linux/verify_dmg.py dist/Snaploom-0.2.0-macOS.dmg
+python3 packaging/linux/verify_dmg.py dist/Snaploom-0.2.1-macOS.dmg
 ```
 
 已有单独组装好的应用时，可直接调用以下命令。第一条会签名指定的应用，第二条用临时副本模拟升级并测试缺少密钥、标识错误等情况。

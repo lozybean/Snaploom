@@ -11,7 +11,7 @@ mod video;
 mod windows;
 
 use capture::Region;
-use dispatch2::{DispatchQueue, DispatchTime};
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use objc2::{
     MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -113,12 +113,11 @@ fn begin() {
     });
 }
 
-fn dismiss() {
-    let overlay = STATE.with_borrow_mut(|s| s.overlay.take());
-    if let Some(overlay) = overlay {
-        NSCursor::arrowCursor().set();
-        overlay.orderOut(None);
-    }
+fn dismiss() -> Option<Retained<ui::Panel>> {
+    let overlay = STATE.with_borrow_mut(|s| s.overlay.take())?;
+    NSCursor::arrowCursor().set();
+    overlay.orderOut(None);
+    Some(overlay)
 }
 
 fn cancel() {
@@ -133,34 +132,60 @@ fn output_directory() -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn save_screenshot(image: Image, panel: Retained<ui::Panel>) {
+    // Keep the original selection and undo history out of the way of the
+    // save panel. While busy with no active overlay, hotkeys are ignored.
+    let screen = panel.frame();
+    let panel = MainThreadBound::new(panel, main_thread());
+    let restore = move || {
+        let panel = panel.into_inner(main_thread());
+        panel.makeKeyAndOrderFront(None);
+        panel.orderFrontRegardless();
+        STATE.with_borrow_mut(|s| s.overlay = Some(panel));
+    };
+    // Leave the canvas event handler before AppKit enters its modal run loop.
+    DispatchQueue::main().exec_async(move || {
+        let Some(target) = ui::receipt::screenshot_destination() else {
+            return restore();
+        };
+        std::thread::spawn(move || {
+            let result = output::save_png(&image, &target);
+            DispatchQueue::main().exec_async(move || match result {
+                Ok(()) => {
+                    done(Ok("已保存".into()));
+                    ui::receipt::notice(screen, "截图已保存");
+                }
+                Err(error) => {
+                    message(&format!("无法保存截图到 {}。\n{error}", target.display()));
+                    restore();
+                }
+            });
+        });
+    });
+}
+
 fn export(image: Image, frame: NSRect, kind: ui::Tool) {
-    dismiss();
-    if kind == ui::Tool::Pin {
-        match ui::bitmap(image) {
+    let Some(panel) = dismiss() else { return };
+    match kind {
+        ui::Tool::Save => save_screenshot(image, panel),
+        ui::Tool::Pin => match ui::bitmap(image) {
             Ok(bitmap) => {
                 ui::pin(bitmap, frame);
                 done(Ok("已固定".into()))
             }
             Err(e) => done(Err(e)),
+        },
+        ui::Tool::Copy => {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let result = image.png(&mut bytes);
+                DispatchQueue::main().exec_async(move || {
+                    done(result.and_then(|_| clipboard::copy_png(&bytes)));
+                })
+            });
         }
-        return;
+        _ => unreachable!("invalid screenshot action"),
     }
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = image.png(&mut bytes).and_then(|_| {
-            if kind == ui::Tool::Save {
-                output::save(&bytes).map(Some)
-            } else {
-                Ok(None)
-            }
-        });
-        DispatchQueue::main().exec_async(move || {
-            done(result.and_then(|saved| match saved {
-                Some(file) => clipboard::after_save(file),
-                None => clipboard::copy_png(&bytes),
-            }));
-        })
-    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,7 +301,7 @@ fn action(id: isize) {
         },
         11 => settings::show(),
         10 => message(
-            "唤起截图后，单击选中蓝框预览的窗口，或直接拖动自由框选。选区内部显示手形时可拖动移动，拖动任意一条边或四角可缩放。点标注工具可展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制，下载按钮保存并复制。Esc 取消。\n\n高亮可突出多个区域。水印输入文字后回车确认。点击保存左边的大头针固定截图。贴图可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n点击文字扫描图标后可编辑识别结果。选中文字按 ⌘C 复制，或点「复制全部」。点旁边的二维码可复制扫码结果或打开网页。\n\n长图支持手动滚动和自动滚动。首次自动滚动需允许辅助功能，仅部分应用提供可操作的滚动条。长图和 GIF 点击「完成」保存并复制。\n\n录屏请点 GIF 右侧的摄像机，选分辨率、帧率、系统声音、麦克风和鼠标后点「开始录制」。可暂停和继续。点「完成」保存并复制 MP4 文件，或点「另存为…」选择文件名和目录。系统声音可能包含选区外应用的声音。\n\n设置中可开启登录时自动启动。隐藏菜单栏图标后，重新打开应用即可进入设置。",
+            "唤起截图后，单击选中蓝框预览的窗口，或直接拖动自由框选。选区内部显示手形时可拖动移动，拖动任意一条边或四角可缩放。点标注工具可展开参数。拖动工具栏左侧的六个点可移动工具栏。双击选区或点绿色对勾复制。点下载按钮或按 ⌘S 选择文件名和位置，另存为 PNG，保留剪贴板内容。取消另存可继续编辑。Esc 取消截图。\n\n高亮可突出多个区域。水印输入文字后回车确认。点击下载按钮左边的大头针固定截图。贴图可拖动，滚轮缩放，按住 ⌥ 滚动调整透明度，双击关闭。\n\n点击文字扫描图标后可编辑识别结果。选中文字按 ⌘C 复制，或点「复制全部」。点旁边的二维码可复制扫码结果或打开网页。\n\n长图支持手动滚动和自动滚动。首次自动滚动需允许辅助功能，仅部分应用提供可操作的滚动条。长图和 GIF 点击「完成」保存并复制。\n\n录屏请点 GIF 右侧的摄像机，选分辨率、帧率、系统声音、麦克风和鼠标后点「开始录制」。可暂停和继续。点「完成」保存并复制 MP4 文件，或点「另存为…」选择文件名和目录。系统声音可能包含选区外应用的声音。\n\n设置中可开启登录时自动启动。隐藏菜单栏图标后，重新打开应用即可进入设置。",
         ),
         _ => {}
     }

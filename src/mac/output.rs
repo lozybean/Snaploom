@@ -19,7 +19,7 @@ pub struct Saved {
     pub message: &'static str,
 }
 
-// Never show a partially written recording in Finder.
+// Never show a partially written image or recording in Finder.
 pub(super) struct Pending(PathBuf, PathBuf);
 impl Pending {
     // AVAssetWriter creates the file itself, so give it a fresh path.
@@ -42,6 +42,13 @@ impl Pending {
         let stem = format!("Snaploom-{}", now.as_millis());
         let temp = dir.join(format!(".{stem}.part"));
         Self::open(temp, dir.join(format!("{stem}.{ext}")))
+    }
+    // Keep the temporary file beside the user's destination so the final
+    // rename is atomic, even when saving to another volume.
+    fn at(target: &Path) -> Result<(Self, BufWriter<File>)> {
+        let stamp = UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?.as_nanos();
+        let temp = target.with_file_name(format!(".snaploom-{stamp}.part"));
+        Self::open(temp, target.to_owned())
     }
     fn open(temp: PathBuf, target: PathBuf) -> Result<(Self, BufWriter<File>)> {
         let file = File::options()
@@ -69,9 +76,7 @@ pub fn save_copy(source: &Path, target: &Path) -> Result<()> {
     if source == target {
         return Ok(());
     }
-    let stamp = UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?.as_nanos();
-    let temp = target.with_file_name(format!(".snaploom-{stamp}.part"));
-    let (file, mut writer) = Pending::open(temp, target.to_owned())?;
+    let (file, mut writer) = Pending::at(target)?;
     std::io::copy(&mut input, &mut writer).map_err(|e| e.to_string())?;
     file.commit(writer)?;
     Ok(())
@@ -82,14 +87,11 @@ impl Drop for Pending {
     }
 }
 
-pub fn save(bytes: &[u8]) -> Result<Saved> {
-    let (file, mut writer) = Pending::create("png")?;
-    writer.write_all(bytes).map_err(|e| e.to_string())?;
-    Ok(Saved {
-        path: file.commit(writer)?,
-        poster: None,
-        message: "已保存",
-    })
+pub fn save_png(image: &snaploom::Image, target: &Path) -> Result<()> {
+    let (file, mut writer) = Pending::at(target)?;
+    image.png(&mut writer)?;
+    file.commit(writer)?;
+    Ok(())
 }
 
 pub enum Command {

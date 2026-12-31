@@ -103,6 +103,35 @@ fn png(image: &Image) -> Vec<u8> {
 }
 
 #[test]
+fn screenshot_save_as_writes_only_the_chosen_png_and_preserves_it_on_failure() {
+    let dir = std::env::temp_dir().join(format!(
+        "snaploom-save-as-{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let target = dir.join("我的截图 1.png");
+    let image = Image {
+        width: 2,
+        height: 1,
+        rgb: vec![250, 12, 9, 3, 10, 255],
+    };
+    output::save_png(&image, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), png(&image));
+
+    let crop = image.crop(1, 0, 1, 1);
+    output::save_png(&crop, &target).unwrap();
+    let expected = png(&crop);
+    assert_eq!(fs::read(&target).unwrap(), expected);
+    let invalid = image.crop(0, 0, 0, 0);
+    assert!(output::save_png(&invalid, &target).is_err());
+    assert_eq!(fs::read(&target).unwrap(), expected);
+    assert!(output::save_png(&image, &dir.join("missing/fail.png")).is_err());
+    fs::remove_file(target).unwrap();
+    fs::remove_dir(dir).unwrap(); // No partial files or second copy.
+}
+
+#[test]
 fn recording_and_clipboard_payloads() {
     let page = Image {
         width: 128,
@@ -128,10 +157,6 @@ fn recording_and_clipboard_payloads() {
     fs::remove_file(target).unwrap();
     fs::remove_file(movie).unwrap();
     let first = png(&frames()[0]);
-    let still = output::save(&first).unwrap();
-    assert_eq!(fs::read(&still.path).unwrap(), first);
-    assert!(still.poster.is_none());
-    fs::remove_file(still.path).unwrap();
 
     let scroll = record(frames(), false, false).unwrap();
     assert_eq!(scroll.message, "已保存");

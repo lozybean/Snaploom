@@ -76,7 +76,7 @@ impl ResultWindow {
                 let screen = self.screen().map(|s| s.frame());
                 self.close();
                 if let Some(frame) = screen {
-                    receipt::copied_text(frame);
+                    receipt::notice(frame, "文字已复制到剪贴板");
                 }
             }
             Err(error) => {
